@@ -13,6 +13,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NoobishSVK/fm-dx-webserver
+          ref: 26ca0d2391d272a218c517b6fcf999776d06c672
+          path: .test-upstream
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '24.22.1'
@@ -20,12 +26,6 @@ jobs:
       - name: Syntax check all plugin JavaScript
         run: find plugin -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
       - run: node --test tests/*.test.cjs
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: NoobishSVK/fm-dx-webserver
-          ref: 26ca0d2391d272a218c517b6fcf999776d06c672
-          path: .test-upstream
-          persist-credentials: false
       - name: Check pinned upstream API compatibility
         run: |
           set -euo pipefail
