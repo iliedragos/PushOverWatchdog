@@ -60,25 +60,29 @@ if (endpoint.endsWith('/commits/main')) {
   if (value === 'error') process.exit(1);
   console.log(value);
 } else if (endpoint.includes('/pulls?')) {
-  console.log(fixture.heads.join('\\n'));
-} else if (endpoint.includes('/pulls/')) {
-  console.log(fixture.prHead ?? '');
+  for (const page of fixture.pullPages) console.log(JSON.stringify(page));
 } else if (endpoint.includes('/compare/')) {
   const value = fixture.states[endpoint.split('...')[1]];
   if (!value || value === 'error') process.exit(1);
   console.log(value);
+} else if (endpoint.includes('/status?')) {
+  const head = endpoint.split('/')[4];
+  if (fixture.statusReadFailure === head) process.exit(1);
+  console.log(JSON.stringify({ statuses: fixture.latest[head] ?? [] }));
 } else if (endpoint.includes('/statuses/')) {
   if (fixture.postFailure === endpoint.split('/').pop()) process.exit(1);
 } else process.exit(2);
 `;
-function sweep(t, overrides = {}, prNumber = '') {
+const pr = (head, state = 'open', base = 'main') => ({ state, base: { ref: base }, head: { sha: head } });
+const previousStatus = (state, description = state === 'success' ? 'Last comparison: branch contains main' : 'Last comparison: update branch from main') => ({ context: 'main-freshness', state, description });
+function sweep(t, overrides = {}) {
   const cwd = temp(t);
   const log = path.join(cwd, 'calls');
   fs.writeFileSync(log, '');
   fs.writeFileSync(path.join(cwd, 'gh'), fakeGh, { mode: 0o700 });
-  const fixture = { main, heads, states: Object.fromEntries(heads.map((h, i) => [h, ['behind', 'diverged', 'ahead', 'identical'][i]])), ...overrides };
+  const fixture = { main, pullPages: [heads.map(h => pr(h))], latest: {}, states: Object.fromEntries(heads.map((h, i) => [h, ['behind', 'diverged', 'ahead', 'identical'][i]])), ...overrides };
   const result = run('bash', [path.join(scripts, 'main-freshness.sh')], {
-    cwd, env: { ...process.env, PATH: cwd + path.delimiter + process.env.PATH, REPO: 'fixture/repo', MAIN_SHA: main, PR_NUMBER: prNumber, FIXTURE: JSON.stringify(fixture), CALL_LOG: log },
+    cwd, env: { ...process.env, PATH: cwd + path.delimiter + process.env.PATH, REPO: 'fixture/repo', MAIN_SHA: heads[3], PR_NUMBER: '7', FIXTURE: JSON.stringify(fixture), CALL_LOG: log },
   });
   const calls = fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
   const posts = calls.filter(args => args.includes('POST')).map(args => [args.find(a => a.includes('/statuses/')).split('/').pop(), args.find(a => a.startsWith('state=')), args.find(a => a.startsWith('context='))]);
@@ -91,16 +95,31 @@ test('push sweep maps every comparison state and never posts required check cont
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.posts, heads.map((h, i) => status(h, i < 2 ? 'failure' : 'success')));
 });
-test('PR event refreshes only the current open PR head', t => {
-  const r = sweep(t, { prHead: heads[2] }, '7');
+test('every run refreshes all open heads using current main, ignoring stale event SHA', t => {
+  const r = sweep(t, { pullPages: [[pr(heads[2])], [pr(heads[3]), pr(heads[2])]] });
+  assert.equal(r.status, 0);
+  assert.deepEqual(r.posts, [status(heads[2], 'success'), status(heads[3], 'success')]);
+  assert.ok(r.calls.some(args => args.includes('repos/fixture/repo/compare/' + main + '...' + heads[2])));
+});
+test('closed and retargeted PRs are excluded by the real JSON filter', t => {
+  const r = sweep(t, { pullPages: [[pr(heads[0], 'closed'), pr(heads[1], 'open', 'other'), pr(heads[2])]] });
   assert.equal(r.status, 0);
   assert.deepEqual(r.posts, [status(heads[2], 'success')]);
-  assert.ok(r.calls[0].includes('repos/fixture/repo/pulls/7'));
 });
-test('closed or retargeted PR produces no status', t => {
-  const r = sweep(t, {}, '7');
+test('unchanged freshness statuses are not written again; changed states are', t => {
+  const r = sweep(t, { latest: { [heads[0]]: [previousStatus('failure')], [heads[1]]: [previousStatus('success')], [heads[2]]: [previousStatus('success')], [heads[3]]: [{ ...previousStatus('success'), context: 'other-check' }] } });
   assert.equal(r.status, 0);
-  assert.deepEqual(r.posts, []);
+  assert.deepEqual(r.posts, [status(heads[1], 'failure'), status(heads[3], 'success')]);
+});
+test('old description is migrated once to the last-comparison wording', t => {
+  const r = sweep(t, { pullPages: [[pr(heads[2])]], latest: { [heads[2]]: [previousStatus('success', 'Branch contains the current main (aaaaaaaaaaaa)')] } });
+  assert.equal(r.status, 0);
+  assert.deepEqual(r.posts, [status(heads[2], 'success')]);
+});
+test('status read failure does not cause a blind write or stop other heads', t => {
+  const r = sweep(t, { statusReadFailure: heads[0] });
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.posts, [status(heads[1], 'failure'), status(heads[2], 'success'), status(heads[3], 'success')]);
 });
 test('comparison failure does not stop other heads and fails the run', t => {
   const r = sweep(t, { states: { [heads[0]]: 'error', [heads[1]]: 'ahead', [heads[2]]: 'unknown', [heads[3]]: 'identical' } });
@@ -112,7 +131,7 @@ test('status write failure does not stop other heads and fails the run', t => {
   assert.equal(r.status, 1);
   assert.equal(r.posts.length, 4);
 });
-test('main advances before next comparison', t => {
+test('main advances before next status write', t => {
   const r = sweep(t, { mainResponses: [main, main, heads[0]] });
   assert.equal(r.status, 0);
   assert.deepEqual(r.posts, [status(heads[0], 'failure')]);
@@ -128,7 +147,7 @@ test('main lookup error fails visibly without publishing', t => {
   assert.deepEqual(r.posts, []);
 });
 test('invalid head fails visibly without posting malformed status', t => {
-  const r = sweep(t, { heads: ['bad', heads[2]] });
+  const r = sweep(t, { pullPages: [[pr('bad'), pr(heads[2])]] });
   assert.equal(r.status, 1);
   assert.deepEqual(r.posts, [status(heads[2], 'success')]);
 });

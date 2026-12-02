@@ -7,8 +7,9 @@ on:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 permissions: {}
 concurrency:
-  group: main-freshness-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # A pending run may be replaced; every run sweeps all heads at execution time.
+  group: main-freshness-writer
+  cancel-in-progress: false
 jobs:
   mark-stale-pull-requests:
     runs-on: ubuntu-24.04
@@ -28,6 +29,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          MAIN_SHA: ${{ github.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
         run: bash .github/scripts/main-freshness.sh
