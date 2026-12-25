@@ -149,7 +149,9 @@ test('frequency rotation still detects a fault that spans visits', async t => {
     m.receiver.freq = i % 2 ? '95.500' : '91.600';
     await m.run(10);
   }
-  assert.ok(m.titles().length >= 2);
+  for (const freq of ['91.600', '95.500']) {
+    assert.ok(m.requests.some(r => r.form.title.includes('Signal below') && r.form.message.includes(`Frequency: ${freq}`)), freq);
+  }
 });
 
 test('receiver moved away is tuned back after the grace period', async t => {
@@ -342,14 +344,17 @@ test('RadioText is logged once while the station name keeps changing', async t =
 test('an unreachable local feed is logged once per outage', async t => {
   const m = createMonitor(t);
   await m.run(5);
-  const before = m.logs.length;
-  for (let i = 0; i < 20; i++) {
-    m.sockets.findLast(s => s.url.endsWith('/text')).drop();
-    for (const s of m.sockets) if (s.readyState === 0) s.readyState = 3;
-    m.feeds.receiver = false;
-    await m.run(6);
+  const warnings = () => m.logs.filter(([level, text]) => level === 'warn' && text.includes('/text')).length;
+  for (let outage = 1; outage <= 2; outage++) {
+    const socket = m.sockets.findLast(s => s.url.endsWith('/text'));
+    socket.emit('error', new Error('reset'));
+    socket.drop();
+    m.feeds.refuse = true;
+    await m.run(60);
+    assert.equal(warnings(), outage);
+    m.feeds.refuse = false;
+    await m.run(10);
   }
-  assert.ok(m.logs.slice(before).filter(([level]) => level === 'warn').length <= 21);
 });
 
 test('administrators are admitted while anonymous connections exhaust the budget', t => {
@@ -394,4 +399,82 @@ test('reconnecting to a silent receiver feed is not a recovery', async t => {
   m.sockets.findLast(s => s.url.endsWith('/text')).drop();
   await m.run(60);
   assert.deepEqual(m.titles(), ['Receiver data lost']);
+});
+
+test('a full queue keeps recoveries, stays bounded and reports what it drops', async t => {
+  const m = createMonitor(t);
+  await m.run(5);
+  m.provider.respond = () => 503;
+  for (let i = 0; i < 50; i++) m.dispatchNotifications(`alert ${i}`, 'x', 'noCarrier', 80 + i);
+  for (let i = 0; i < 5; i++) m.dispatchNotifications(`recovery ${i}`, 'x', 'recovery', 80 + i);
+  for (let i = 50; i < 90; i++) m.dispatchNotifications(`alert ${i}`, 'x', 'noCarrier', 80 + i);
+  m.provider.respond = () => 200;
+  m.clear();
+  await m.run(30);
+  assert.equal(m.requests.length, 20);
+  assert.equal(m.titles().filter(x => x.startsWith('recovery')).length, 5);
+  assert.equal(m.titles().at(-1), 'alert 89');
+  assert.equal(m.logs.filter(([, text]) => text.includes('queue is full')).length, 75);
+});
+
+test('open alerts survive a timing change and a monitoring pause', async t => {
+  const m = createMonitor(t, { config: { rdsGroupMonitoringEnabled: true } });
+  await m.run(30);
+  m.receiver.sig = 5;
+  await m.run(40);
+  m.saveConfig({ checkIntervalSeconds: 3, rdsGroupMissingSeconds: 12 });
+  await m.run(20);
+  m.saveConfig({ enabled: false });
+  await m.run(20);
+  m.receiver.sig = 70;
+  m.saveConfig({ enabled: true });
+  await m.run(40);
+  assert.deepEqual(m.titles(), ['Signal below threshold / white noise', 'Recovery']);
+});
+
+test('input loss is counted from the moment monitoring is enabled', async t => {
+  const m = createMonitor(t);
+  await m.run(30);
+  m.saveConfig({ enabled: false });
+  assert.equal(m.getConfig().enabled, false);
+  m.feeds.receiver = false;
+  await m.run(300);
+  m.saveConfig({ enabled: true });
+  await m.run(50);
+  assert.deepEqual(m.titles(), []);
+  await m.run(20);
+  assert.deepEqual(m.titles(), ['Receiver data lost']);
+});
+
+test('returning from another frequency does not raise a false RDS group loss', async t => {
+  const m = createMonitor(t, { config: { rdsGroupMonitoringEnabled: true, forceRetuneSeconds: 0 } });
+  await m.run(30);
+  m.receiver.freq = '98.000';
+  await m.run(60);
+  m.feeds.groups = false;
+  m.receiver.freq = '91.600';
+  await m.run(6);
+  m.feeds.groups = true;
+  await m.run(30);
+  assert.deepEqual(m.titles(), []);
+});
+
+test('stale receiver values are not evaluated while /text reconnects', async t => {
+  const m = createMonitor(t, { config: { recoverySeconds: 1 } });
+  await m.run(30);
+  m.receiver.sig = 5;
+  await m.run(40);
+  m.feeds.receiver = false;
+  await m.run(20);
+  m.receiver.sig = 70;
+  m.sockets.findLast(s => s.url.endsWith('/text')).drop();
+  m.feeds.refuse = true;
+  await m.run(30);
+  assert.equal(m.titles().includes('Recovery'), false);
+});
+
+test('only receivable frequencies and usable loss durations are accepted', t => {
+  const m = createMonitor(t, { config: { frequencies: ['Infinity', '0.0001', '1e300', '91,6'], inputLossSeconds: 3 } });
+  assert.deepEqual(Array.from(m.getConfig().frequencies), ['91.600']);
+  assert.equal(m.getConfig().inputLossSeconds, 10);
 });

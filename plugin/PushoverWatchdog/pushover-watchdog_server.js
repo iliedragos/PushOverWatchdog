@@ -61,6 +61,8 @@ const MAX_PUSHOVER_MESSAGE_CHARS = 950;
 const MAX_PUSHOVER_EMERGENCY_SECONDS = 10800;
 const MAX_TELEGRAM_MESSAGE_CHARS = 4000;
 const MAX_FREQUENCIES = 64;
+const MIN_FREQUENCY_MHZ = 0.001;
+const MAX_FREQUENCY_MHZ = 1000;
 const MIN_TUNE_COMMAND_GAP_MS = 3000;
 const MAX_NOTIFICATION_RESPONSE_BYTES = 32768;
 const MAX_CONFIG_STRING_CHARS = 512;
@@ -70,6 +72,7 @@ const LOCAL_FEED_RECONNECT_MS = 5000;
 // The tuner reports several times per second. Older values are not evaluated.
 const RECEIVER_DATA_STALE_MS = 5000;
 const AUDIO_DATA_STALE_MS = 10000;
+const MIN_INPUT_LOSS_SECONDS = 10;
 const RDS_GROUP_ARM_VALID_PACKETS = 3;
 const RDS_GROUP_INTERRUPTION_UNREADABLE_FRAMES = BASE_INTERRUPTION_UNREADABLE_FRAMES;
 const RDS_GROUP_TARGET_STABLE_MS = 2000;
@@ -247,7 +250,7 @@ const defaultConfig = {
   stereoRecoverySeconds: 30,
 
   // Alert when receiver data or previously available audio stops arriving, since
-  // the other checks are blind meanwhile. 0 disables this alert.
+  // the other checks are blind meanwhile. Minimum 10; 0 disables this alert.
   inputLossSeconds: 60,
 
   recoverySeconds: 10,
@@ -361,6 +364,8 @@ function mergeAndNormalizeConfig(rawConfig) {
   merged.stereoMinOffSamples = positiveNumber(merged.stereoMinOffSamples, defaultConfig.stereoMinOffSamples, 1);
   merged.stereoRecoverySeconds = positiveNumber(merged.stereoRecoverySeconds, defaultConfig.stereoRecoverySeconds, 1);
   merged.inputLossSeconds = positiveNumber(merged.inputLossSeconds, defaultConfig.inputLossSeconds, 0);
+  // Shorter gaps cannot be told apart from normal feed jitter.
+  if (merged.inputLossSeconds > 0) merged.inputLossSeconds = Math.max(MIN_INPUT_LOSS_SECONDS, merged.inputLossSeconds);
   merged.recoverySeconds = positiveNumber(merged.recoverySeconds, defaultConfig.recoverySeconds, 1);
   merged.alertCooldownMinutes = positiveNumber(merged.alertCooldownMinutes, defaultConfig.alertCooldownMinutes, 0);
   merged.pushoverPriority = Math.max(-2, Math.min(2, Math.trunc(finiteNumber(merged.pushoverPriority, defaultConfig.pushoverPriority))));
@@ -726,7 +731,7 @@ function normalizeFrequencies(value) {
   const seen = new Set();
   for (const item of list) {
     const n = Number(String(item).replace(',', '.').trim());
-    if (!Number.isFinite(n) || n <= 0) continue;
+    if (!(n >= MIN_FREQUENCY_MHZ && n <= MAX_FREQUENCY_MHZ)) continue;
     const f = n.toFixed(3);
     if (!seen.has(f)) {
       seen.add(f);
@@ -759,6 +764,8 @@ let currentAudio = {
 let lastAudioStream = null;
 let lastReceiverDataAt = 0;
 let textFeedOpenedAt = 0;
+let receiverDataStale = false;
+let monitoringEnabledAt = 0;
 let lastAudioDataAt = 0;
 let inputConditions = createConditions(INPUT_CONDITIONS);
 let audioDataHandler = null;
@@ -1122,6 +1129,14 @@ function createConditions(definitions) {
   return Object.fromEntries(Object.keys(definitions).map(kind => [kind, createCondition()]));
 }
 
+// Open alerts are kept so that they can still be closed by a recovery message.
+function restartConditionTimers(conditions) {
+  for (const condition of Object.values(conditions)) {
+    condition.since = 0;
+    condition.recoverySince = 0;
+  }
+}
+
 function getState(freq) {
   const key = frequencyKey(freq);
   if (!states.has(key)) {
@@ -1142,7 +1157,14 @@ function getState(freq) {
 }
 
 function resetFrequencyStates() {
+  const previous = states;
   states = new Map();
+  for (const freq of config.frequencies) {
+    const conditions = previous.get(frequencyKey(freq))?.conditions;
+    if (!conditions) continue;
+    restartConditionTimers(conditions);
+    getState(freq).conditions = conditions;
+  }
   freqIndex = 0;
   activeFrequency = null;
   activeTuneStartedAt = 0;
@@ -1176,6 +1198,7 @@ function suspendRdsGroupTrackingForOffTarget(freq, observedFreq) {
 function resetAllRdsGroupTracking() {
   for (const st of states.values()) {
     clearRdsGroupObservationState(st);
+    if (config.rdsGroupMonitoringEnabled) continue;
     st.conditions.rdsGroupsMissing = createCondition();
     st.conditions.rdsGroupInterrupted = createCondition();
   }
@@ -1435,6 +1458,7 @@ const textFeed = createLocalFeed({
   onMessage: message => {
     lastData = sanitizeReceiverData(JSON.parse(message.toString()));
     lastReceiverDataAt = monotonicNow();
+    receiverDataStale = false;
     updateObservedFrequencyTracking(lastData, lastReceiverDataAt);
     recordRadioTextIfChanged(lastData);
   },
@@ -2037,7 +2061,8 @@ function runCheck(now) {
     detachAudioMonitor();
     rdsGroupFeed.close();
     // Input-loss detection starts over when monitoring is enabled again.
-    inputConditions = createConditions(INPUT_CONDITIONS);
+    restartConditionTimers(inputConditions);
+    monitoringEnabledAt = now;
     lastAudioDataAt = 0;
     suspendEvaluation(now);
     return true;
@@ -2080,7 +2105,10 @@ function runCheck(now) {
 }
 
 function isReceiverDataStale(now) {
-  return textFeed.isConnected() && now - Math.max(lastReceiverDataAt, textFeedOpenedAt) > RECEIVER_DATA_STALE_MS;
+  // Without a /text connection the shared in-process receiver object is used, and
+  // its age is unknown. Data already known to be stale stays so until a message.
+  if (textFeed.isConnected() && now - Math.max(lastReceiverDataAt, textFeedOpenedAt) > RECEIVER_DATA_STALE_MS) receiverDataStale = true;
+  return receiverDataStale;
 }
 
 function evaluateMonitoringInputs(freq, now) {
@@ -2092,7 +2120,7 @@ function evaluateMonitoringInputs(freq, now) {
 
   updateCondition(inputConditions, 'receiverLost', {
     active: requiredSeconds > 0 && receiverStale && !tunerMayStop,
-    since: lastReceiverDataAt || textFeedOpenedAt, requiredSeconds, freq, now,
+    since: Math.max(lastReceiverDataAt || textFeedOpenedAt, monitoringEnabledAt), requiredSeconds, freq, now,
     reason: elapsed => `No receiver data for ${Math.round(elapsed)} seconds. Signal, RDS and stereo cannot be monitored; check the tuner connection.`
   });
   updateCondition(inputConditions, 'audioLost', {
@@ -2420,7 +2448,12 @@ function enqueueNotification(channel, notification) {
   // A repeated reminder replaces the waiting one unless a recovery lies between.
   const previous = queue.findLastIndex(item => item.freq === notification.freq && [notification.kind, 'recovery'].includes(item.kind));
   if (previous > 0 && queue[previous].kind === notification.kind && notification.kind !== 'recovery') queue.splice(previous, 1);
-  if (queue.length >= MAX_QUEUED_NOTIFICATIONS) queue.splice(1, 1);
+  if (queue.length >= MAX_QUEUED_NOTIFICATIONS) {
+    // Recoveries close incidents, so give up the oldest waiting alert first.
+    const oldestAlert = queue.findIndex((item, index) => index > 0 && item.kind !== 'recovery');
+    const [dropped] = queue.splice(Math.max(1, oldestAlert), 1);
+    logWarn(`[${PLUGIN_NAME}] ${channelLabel(channel)} queue is full; dropped an undelivered notification: ${dropped.kind}${dropped.freq ? ` ${frequencyKey(dropped.freq)} MHz` : ''}.`);
+  }
   queue.push(notification);
   if (queue.length === 1) void drainNotifications(channel, queue);
 }

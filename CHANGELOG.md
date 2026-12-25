@@ -12,6 +12,7 @@
 - Fixed a false RDS group loss alert when the carrier returns, and RDS group alerts that were never closed after a retune or `/rds` reconnect.
 - Time while the receiver is tuned elsewhere or delivers no data no longer counts toward a fault or recovery. A manual return to the target gets the same settling time as a tune command.
 - Fault timing uses a monotonic clock; a backward system-clock correction could stop the checks until the clock caught up.
+- Changing timing settings or pausing monitoring no longer forgets open alerts, so they can still be closed.
 - Notifications show the active RadioText A/B buffer instead of always preferring the first one.
 
 ### Notifications

@@ -99,11 +99,11 @@ function createMonitor(t, options = {}) {
     require: name => modules[name] || require(name)
   };
   vm.createContext(sandbox);
-  vm.runInContext(`${source}\nglobalThis.testApi = { runtime, saveConfig, currentStatusPayload, getConfig: () => config, rtLog: () => radioTextLogEntries };`, sandbox, { filename: backend });
+  vm.runInContext(`${source}\nglobalThis.testApi = { runtime, saveConfig: json => saveConfig(JSON.parse(json)), currentStatusPayload, dispatchNotifications, getConfig: () => config, rtLog: () => radioTextLogEntries };`, sandbox, { filename: backend });
   const api = sandbox.testApi;
   t.after(() => { api.runtime.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
 
-  const feeds = { receiver: true, audio: true, groups: true };
+  const feeds = { receiver: true, audio: true, groups: true, refuse: false };
   let audioLevel = 8000;
   function pcm() {
     const buffer = Buffer.alloc(400);
@@ -113,7 +113,10 @@ function createMonitor(t, options = {}) {
   async function step() {
     mono += 500;
     wall += 500;
-    for (const socket of sockets) if (socket.readyState === 0) socket.open();
+    for (const socket of sockets) {
+      if (socket.readyState !== 0) continue;
+      if (feeds.refuse) { socket.emit('error', new Error('refused')); socket.drop(); } else socket.open();
+    }
     if (feeds.receiver) socketFor('/text')?.emit('message', Buffer.from(JSON.stringify(receiver)));
     if (feeds.receiver && feeds.groups) {
       const block = feeds.groups === 'unreadable' ? '----' : '0408';
@@ -130,7 +133,10 @@ function createMonitor(t, options = {}) {
   const run = async seconds => { for (let i = 0; i < seconds * 2; i++) await step(); };
   const titles = () => requests.map(r => r.form.title?.replace('FM-DX: ', ''));
   return {
-    ...api, dir, configPath, receiver, feeds, provider, requests, titles, logs, commands, audio, sockets, timers, pluginsWss, run, flush,
+    ...api, dir,
+    // Pass JSON as the real transport does; objects of another realm are not plain there.
+    saveConfig: value => api.saveConfig(JSON.stringify(value)),
+    configPath, receiver, feeds, provider, requests, titles, logs, commands, audio, sockets, timers, pluginsWss, run, flush,
     followTuning: () => { followsTuning = true; },
     setAudio: level => { audioLevel = level; },
     jumpWallClock: ms => { wall += ms; },

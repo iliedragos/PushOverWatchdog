@@ -80,6 +80,7 @@
   let rtLogPaged = false;
   let settingsEdited = false;
   let savePending = false;
+  let editedAfterSave = false;
 
   function wsUrl() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -161,8 +162,9 @@
         config = msg.value;
         receivedConfig = true;
         // A reconnect or another administrator's save must not discard edits.
-        if (!settingsEdited || savePending) renderModal();
-        else if (changed) toast('info', 'Settings were changed elsewhere. Saving this form will overwrite them.');
+        if (!settingsEdited || (savePending && !editedAfterSave)) renderModal();
+        else if (changed && !savePending) toast('info', 'Settings were changed elsewhere. Saving this form will overwrite them.');
+        savePending = false;
       }
       if (msg.type === 'PushoverWatchdog:status') {
         if (!isPlainObject(msg.value)) return;
@@ -338,12 +340,14 @@
       modal = document.createElement('div');
       modal.id = 'pushover-watchdog-modal';
       modal.className = 'pwd-modal hidden';
-      modal.addEventListener('input', () => { settingsEdited = true; });
+      modal.addEventListener('input', () => {
+        settingsEdited = true;
+        editedAfterSave = savePending;
+      });
       document.body.appendChild(modal);
     }
 
     settingsEdited = false;
-    savePending = false;
     modal.innerHTML = `
       <div class="pwd-card">
         <div class="pwd-header">
@@ -435,7 +439,7 @@
           ${checkbox('pwd-rds-groups-require-carrier', 'RDS group stream monitoring requires carrier present', config.rdsGroupRequireCarrier)}
           ${field('pwd-blank-dbfs', 'Blank audio threshold dBFS', config.audioSilenceThresholdDbfs, 'number', 'Typical start: -45 dBFS. More negative = less sensitive.')}
           ${field('pwd-blank-seconds', 'Blank duration seconds', config.blankSeconds, 'number')}
-          ${field('pwd-input-loss-seconds', 'Receiver / audio feed loss duration seconds', config.inputLossSeconds ?? 60, 'number', 'Alert when tuner data or captured audio stops reaching the monitor for this long. 0 disables this alert.')}
+          ${field('pwd-input-loss-seconds', 'Receiver / audio feed loss duration seconds', config.inputLossSeconds ?? 60, 'number', 'Alert when tuner data or captured audio stops reaching the monitor for this long. Minimum 10 seconds; 0 disables this alert.')}
           ${field('pwd-recovery-seconds', 'Recovery confirmation seconds', config.recoverySeconds, 'number')}
         </div>
 
@@ -543,7 +547,7 @@
     }
     const frequencies = document.getElementById('pwd-frequencies').value
       .split(/[\s,;]+/).filter(Boolean);
-    if (!frequencies.some(value => Number(value) > 0)) {
+    if (!frequencies.some(value => Number(value) >= 0.001 && Number(value) <= 1000)) {
       toast('error', 'Enter at least one valid frequency in MHz, for example 91.600. Nothing was saved.');
       return;
     }
@@ -600,6 +604,7 @@
       includeRdsInfo: document.getElementById('pwd-rds').checked
     };
     // The form stays marked as edited until the server returns the saved values.
+    editedAfterSave = false;
     savePending = sendUserAction('PushoverWatchdog:saveConfig', next);
   }
 

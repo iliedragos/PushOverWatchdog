@@ -311,9 +311,9 @@ Triggered when the monitor itself stops receiving input, for example after a tun
 "inputLossSeconds": 60
 ```
 
-Set it to `0` to disable the alert. Audio loss is reported only if audio was received since FM-DX Webserver started. Receiver loss is not reported when FM-DX Webserver is configured to shut the tuner down automatically while nobody is listening.
+The minimum is 10 seconds. Set it to `0` to disable the alert. Audio loss is reported only if audio was received since FM-DX Webserver started. Receiver loss is not reported when FM-DX Webserver is configured to shut the tuner down automatically while nobody is listening.
 
-While receiver data is missing, or while the receiver is tuned elsewhere, the other checks are paused: that time counts neither toward a fault nor toward a recovery.
+While receiver data is missing, or while the receiver is tuned elsewhere, the other checks are paused: that time counts neither toward a fault nor toward a recovery. Rotation between configured frequencies is different: a fault that is still present at the next visit counts from when it was first seen, so that short visits can still detect it.
 
 ---
 
@@ -331,13 +331,13 @@ Recovery is confirmed only after the condition remains normal for the configured
 "recoverySeconds": 10
 ```
 
-Each fault recovers independently, so a problem that persists does not hide the recovery of another one. Faults that recover together are reported in one message. Every alert is followed by its own recovery message; `alertCooldownMinutes` limits only the reminders for a fault that is still active.
+Each fault recovers independently, so a problem that persists does not hide the recovery of another one. Faults that recover together are reported in one message. Every alert is followed by its own recovery message, unless the check or the frequency is removed from the configuration while the fault is open; `alertCooldownMinutes` limits only the reminders for a fault that is still active.
 
 ---
 
 ## Notification Delivery
 
-If a notification service cannot be reached or reports a server error, the plugin retries for up to one hour, first after 5 seconds and then at most every 5 minutes. Order is preserved per channel, and a late message states when the event was detected. Requests that the service rejects, for example because of a wrong key, are not repeated.
+If a notification service cannot be reached or reports a server error, the plugin retries for up to one hour, first after 5 seconds and then at most every 5 minutes. Order is preserved per channel, and a late message states when the event was detected. If a service accepts a message but its answer is lost, that message can arrive twice. Requests that the service rejects, for example because of a wrong key, are not repeated.
 
 ---
 
