@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 const frontend = fs.readFileSync(path.resolve(__dirname, '../plugin/PushoverWatchdog/pushover-watchdog.js'), 'utf8');
 
-function harness(t) {
+function harness(t, elements = () => null) {
   const timers = new Set();
   const sockets = [];
   let admin = true;
@@ -29,14 +29,15 @@ function harness(t) {
     receive(value) { this.emit('message', { data: JSON.stringify(value) }); }
   }
   const window = { location: { protocol: 'https:', host: 'radio.example', pathname: '/' } };
-  const document = { readyState: 'loading', body: {}, querySelector: () => { adminChecks++; return admin ? {} : null; }, getElementById: () => null, addEventListener() {}, removeEventListener() {} };
+  const document = { readyState: 'loading', body: {}, querySelector: () => { adminChecks++; return admin ? {} : null; }, getElementById: elements, addEventListener() {}, removeEventListener() {} };
   const timer = (fn, ms) => { const handle = { fn, ms }; timers.add(handle); return handle; };
-  const context = { performance: { now: () => now }, JSON: { parse(value) { parses++; return JSON.parse(value); }, stringify: JSON.stringify }, window, document, WebSocket: Socket, setTimeout: timer, setInterval: timer, clearTimeout: x => timers.delete(x), clearInterval: x => timers.delete(x) };
+  const toasts = [];
+  const context = { sendToast: (...args) => toasts.push(args), performance: { now: () => now }, JSON: { parse(value) { parses++; return JSON.parse(value); }, stringify: JSON.stringify }, window, document, WebSocket: Socket, setTimeout: timer, setInterval: timer, clearTimeout: x => timers.delete(x), clearInterval: x => timers.delete(x) };
   vm.createContext(context);
-  const injected = frontend.replace(/\}\)\(\);\s*$/, 'renderModal = () => {}; ensureRtLogModal = () => ({ classList: { contains: () => true } }); window.testApi = { connect, runtime, deactivateAdminUi, snapshot: () => ({ config, status, rtLogEntries }) }; })();');
+  const injected = frontend.replace(/\}\)\(\);\s*$/, 'renderModal = () => {}; ensureRtLogModal = () => ({ classList: { contains: () => true } }); window.testApi = { toast, saveFromUi, connect, runtime, deactivateAdminUi, snapshot: () => ({ config, status, rtLogEntries }) }; })();');
   vm.runInContext(injected, context);
   t.after(() => window.testApi.runtime.stop());
-  return { ...window.testApi, timers, sockets, parses: () => parses, adminChecks: () => adminChecks, advance: ms => { now += ms; }, logout: () => { admin = false; }, fire(ms) {
+  return { ...window.testApi, toasts, timers, sockets, parses: () => parses, adminChecks: () => adminChecks, advance: ms => { now += ms; }, logout: () => { admin = false; }, fire(ms) {
     const handle = [...timers].find(x => x.ms === ms);
     assert.ok(handle, `expected ${ms}ms timer`);
     timers.delete(handle);
@@ -207,4 +208,29 @@ test('queued frames stop parsing and DOM checks while browser close is asynchron
   socket.finishClose();
   h.fire(5000);
   assert.equal(h.sockets.length, 2);
+});
+
+test('toast text from remote services cannot inject markup', t => {
+  const h = harness(t);
+  h.toast('error', 'Zabbix rejected data: <img src=x onerror="alert(1)">');
+  assert.equal(h.toasts[0][2], 'Zabbix rejected data: &lt;img src=x onerror=&quot;alert(1)&quot;&gt;');
+});
+
+test('saving without a connection is reported instead of dropped', t => {
+  const values = { 'pwd-frequencies': '91.600' };
+  const h = harness(t, id => ({ value: values[id] ?? '1', checked: true, remove() {} }));
+  h.saveFromUi();
+  assert.match(h.toasts[0][2], /Not connected/);
+  h.connect();
+  h.sockets[0].open();
+  h.saveFromUi();
+  const sent = h.sockets[0].sent.at(-1);
+  assert.equal(sent.type, 'PushoverWatchdog:saveConfig');
+  assert.deepEqual(Array.from(sent.value.frequencies), ['91.600']);
+  for (const invalid of ['', 'abc', 'Infinity', '0']) {
+    values['pwd-frequencies'] = invalid;
+    h.saveFromUi();
+    assert.match(h.toasts.at(-1)[2], /valid frequency/);
+  }
+  assert.equal(h.sockets[0].sent.at(-1), sent);
 });

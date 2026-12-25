@@ -19,9 +19,9 @@ jobs:
           ref: 26ca0d2391d272a218c517b6fcf999776d06c672
           path: .test-upstream
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '24.22.1'
+          node-version: '24.24.0'
           package-manager-cache: false
       - name: Syntax check all plugin JavaScript
         run: find plugin -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check

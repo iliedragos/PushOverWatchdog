@@ -1,9 +1,8 @@
 # Security
 
-The runtime configuration file is intentionally ignored by `.gitignore`:
+The runtime configuration file is intentionally ignored by `.gitignore`, wherever it is placed in a checkout:
 
 ```text
-plugins_configs/PushoverWatchdog.json
 PushoverWatchdog.json
 ```
 
@@ -15,11 +14,13 @@ If you find a security issue, report it privately to the repository owner instea
 
 FM-DX Webserver's shared `/data_plugins` transport may rebroadcast client-originated plugin messages. Pushover Watchdog therefore treats all backend responses as administrator-only, refreshes the live FM-DX session before privileged actions, never sends notification credentials to the browser, and authenticates backend-to-frontend responses with a per-admin-connection random channel token. Keep these checks intact when adding new plugin message types.
 
+The host also rebroadcasts the administrator's own `saveConfig` message to every `/data_plugins` client, including visitors who are not logged in. The plugin cannot prevent this. For that reason notification keys and tokens must never become editable in the browser form; they can only be changed in the configuration file.
+
 ## WebSocket resource limits (v1.0.6)
 
 Each attached connection has one running plugin action and at most eight pending actions. Across this plugin runtime, at most 64 actions run and 256 actions wait. Test-notification requests remain inside the worker until their existing transport deadline finishes. Disconnect and runtime shutdown discard queued actions and settle authorization waits.
 
-Token buckets apply before JSON parsing: per connection, a burst of 200 frames or 2 MiB, replenished over two seconds; globally, 2,000 frames or 16 MiB per second. Plugin action and connection-attachment buckets each allow a burst of 128, replenished over two seconds. At most 512 shared connections receive this plugin's handlers. At global capacity, excess plugin work/attachments are ignored; clients can retry after pressure subsides. Recognized Watchdog queue overflow terminates that socket. Generic preparse rate overflow detaches only Watchdog processing and preserves other shared listeners; a single oversized frame remains ignored as before. The admin frontend closes and reconnects its own plugin socket if authenticated initial configuration does not arrive within ten seconds, using the existing five-second reconnect delay. An unregistered connection receives no administrator channel token or plugin responses.
+Token buckets apply before JSON parsing: per connection, a burst of 200 frames or 2 MiB, replenished over two seconds; globally, 2,000 frames or 16 MiB per second. Plugin action and connection-attachment buckets each allow a burst of 128, replenished over two seconds. At most 512 shared connections receive this plugin's handlers. Connections whose session is already administrator-authenticated are exempt from both attachment limits, so anonymous connections cannot keep an administrator from receiving the genuine channel token first. At global capacity, excess plugin work/attachments are ignored; clients can retry after pressure subsides. Recognized Watchdog queue overflow terminates that socket. Generic preparse rate overflow detaches only Watchdog processing and preserves other shared listeners; a single oversized frame remains ignored as before. The admin frontend closes and reconnects its own plugin socket if authenticated initial configuration does not arrive within ten seconds, using the existing five-second reconnect delay. An unregistered connection receives no administrator channel token or plugin responses.
 
 Before each send, the existing `bufferedAmount` plus the serialized response must fit within 256 KiB; a slow consumer exceeding this ceiling is terminated. Authentication rejection replies are limited to one per connection per five seconds, with a shared warning-log budget of one per second.
 
@@ -34,3 +35,5 @@ The browser limits all inbound plugin-socket traffic before JSON parsing and das
 Exhausting either budget closes only the plugin-owned browser socket and suppresses queued message processing. Reconnect delays grow from 5 to 10, 20, 40 and 60 seconds and remain capped there across repeated floods. A connection that receives authenticated config, stays open for at least one minute, and closes without a flood resets the delay to five seconds. Logout/runtime shutdown clears reconnect timers. Other host/plugin sockets are not closed.
 
 This bounds this frontend's aggregate parsing work, including invalid-token and malformed messages. Under a sustained transport flood the plugin UI may remain disconnected, and the browser/host still incurs frame delivery and assembly costs. Transport-wide admission, isolation and output limits remain the FM-DX host/reverse proxy's responsibility. The Node VM regression suite does not constitute a live-browser responsiveness or receiver integration test.
+
+Settings, status and RadioText values are written to the panel through DOM properties and text nodes. The panel markup itself is constant; keep values from the configuration or the WebSocket out of `innerHTML`.

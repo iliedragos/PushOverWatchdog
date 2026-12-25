@@ -1,5 +1,48 @@
 # Changelog
 
+## v1.1.0 - 2026-12-25
+
+### Monitoring
+
+- New **receiver data lost** and **audio feed lost** alerts (`inputLossSeconds`, default 60, 0 disables). Previously a dead tuner or audio capture left the last good values in place and the station looked healthy.
+- Fixed a false second stereo alert, without a recovery message, right after a stereo recovery. Samples of the closed incident were counted again.
+- Every alert is now followed by its recovery message. A recovery within `alertCooldownMinutes` of the previous one was dropped, so the last message still reported a fault.
+- Faults recover independently. A persistent fault no longer blocks the recovery message of another, or delays the alert for its next occurrence until the cooldown ends. Simultaneous recoveries still share one message.
+- Losing the audio feed during a silence alert is no longer reported as recovered modulation.
+- Fixed a false RDS group loss alert when the carrier returns, and RDS group alerts that were never closed after a retune or `/rds` reconnect.
+- Time while the receiver is tuned elsewhere or delivers no data no longer counts toward a fault or recovery. A manual return to the target gets the same settling time as a tune command.
+- Fault timing uses a monotonic clock; a backward system-clock correction could stop the checks until the clock caught up.
+- Changing timing settings or pausing monitoring no longer forgets open alerts, so they can still be closed.
+- Notifications show the active RadioText A/B buffer instead of always preferring the first one.
+
+### Notifications
+
+- Undelivered notifications are retried for up to one hour, in order per channel, with a bounded queue. Late messages state when the event was detected. Previously an alert was lost if the connection failed at that moment.
+- Zabbix events carry the time of detection rather than the time of sending.
+
+### Configuration
+
+- A configuration file with a JSON error is never overwritten. Previously a single typing mistake at startup replaced the file, including all keys, with defaults. Monitoring stays disabled until the file is corrected.
+- Files saved with a UTF-8 byte order mark are accepted.
+- Saving after the file was deleted keeps the loaded credentials.
+- Empty numeric fields use the default instead of 0.
+- Replaced the redundant `fs.watch` plus polling reload with one check per second.
+
+### Admin panel
+
+- Unsaved edits survive a reconnect or a change made elsewhere.
+- Saving or testing without a connection reports an error instead of doing nothing, and an invalid frequency list is not saved.
+- Text shown in FM-DX toasts is HTML-escaped, because it can contain a remote service's error text.
+- Loaded older RadioText log pages are kept when a new entry arrives; a custom bandwidth from the configuration file stays selected.
+- Settings values are added to the panel through DOM properties instead of generated HTML.
+
+### Other
+
+- RadioText is logged once per change also for stations with a changing PS name.
+- Administrators are always admitted to the plugin channel, even while anonymous connections exhaust the attachment budget.
+- Local `/text` and `/rds` connections share one implementation, honour the reconnect delay and log an outage once instead of every few seconds.
+- Added end-to-end monitoring regression tests and the missing `.gitignore`; updated CI to Node.js 24.24.0 and actions/setup-node 7.2.0.
+
 ## v1.0.7 - 2026-11-10
 
 - Limited administrator frontend traffic before JSON parsing and dashboard authentication checks: 200-frame and 2 MiB UTF-16 text-storage bursts, replenished over two seconds.

@@ -44,6 +44,7 @@
   "stereoRequireAudio": true,
   "stereoRequireRdsValid": false,
   "stereoRecoverySeconds": 30,
+  "inputLossSeconds": 60,
   "recoverySeconds": 10,
   "alertCooldownMinutes": 10,
   "sendRecoveryNotifications": true,
