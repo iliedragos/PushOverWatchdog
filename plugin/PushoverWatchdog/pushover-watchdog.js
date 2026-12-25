@@ -54,7 +54,7 @@
   }
 
   const pluginName = 'Pushover Watchdog';
-  const pluginVersion = '1.0.7';
+  const pluginVersion = '1.1.0';
   const pluginAuthor = 'by Play Radio Constanta';
   const maxPluginMessageBytes = 65536;
   // Bound aggregate work before parsing or inspecting the dashboard DOM.
@@ -77,6 +77,9 @@
   let rtLogHasMore = false;
   let rtLogBefore = null;
   let rtLogAppendNext = false;
+  let rtLogPaged = false;
+  let settingsEdited = false;
+  let savePending = false;
 
   function wsUrl() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -154,9 +157,12 @@
         if (!isPlainObject(msg.value)) return;
         runtimeClearTimer(wsConfigTimer);
         wsConfigTimer = null;
+        const changed = JSON.stringify(config) !== JSON.stringify(msg.value);
         config = msg.value;
         receivedConfig = true;
-        renderModal();
+        // A reconnect or another administrator's save must not discard edits.
+        if (!settingsEdited || savePending) renderModal();
+        else if (changed) toast('info', 'Settings were changed elsewhere. Saving this form will overwrite them.');
       }
       if (msg.type === 'PushoverWatchdog:status') {
         if (!isPlainObject(msg.value)) return;
@@ -169,10 +175,12 @@
       }
       if (msg.type === 'PushoverWatchdog:rtLogChanged') {
         const rtLogModal = document.getElementById('pushover-watchdog-rtlog-modal');
-        if (rtLogModal && !rtLogModal.classList.contains('hidden')) requestRtLog(true);
+        // Do not jump back to the first page while older entries are being read.
+        if (rtLogModal && !rtLogModal.classList.contains('hidden') && !rtLogPaged) requestRtLog(true);
       }
       if (msg.type === 'PushoverWatchdog:toast') {
         if (!isPlainObject(msg.value)) return;
+        if (msg.value.level === 'error') savePending = false;
         toast(msg.value.level || 'info', msg.value.message || 'Pushover Watchdog update');
       }
     });
@@ -182,6 +190,7 @@
       wsConfigTimer = null;
       ws = null;
       channelToken = null;
+      savePending = false;
       if (runtime.stopped || !isAdminAuthenticated()) return;
       if (!flooded && receivedConfig && performance.now() - openedAt >= stableConnectionMs) {
         wsReconnectDelayMs = baseReconnectDelayMs;
@@ -199,16 +208,23 @@
 
   function send(type, value) {
     const payload = JSON.stringify({ type, value });
-    if (runtime.stopped || !isAdminAuthenticated()) return;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try { ws.send(payload); } catch (_) {}
-    }
+    if (runtime.stopped || !isAdminAuthenticated()) return false;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try { ws.send(payload); } catch (_) { return false; }
+    return true;
+  }
+
+  function sendUserAction(type, value) {
+    if (send(type, value)) return true;
+    toast('error', 'Not connected to FM-DX Webserver. Nothing was sent; try again in a few seconds.');
+    return false;
   }
 
   function toast(level, message) {
     if (typeof sendToast === 'function') {
       const cls = level === 'error' ? 'error' : level === 'success' ? 'success important' : 'info';
-      sendToast(cls, pluginName, safeText(message, 300), false, false);
+      // FM-DX inserts toast text as HTML, and it can contain remote error text.
+      sendToast(cls, pluginName, escapeHtml(safeText(message, 300)), false, false);
     } else {
       console.log(`${pluginName}: ${safeText(message, 300)}`);
     }
@@ -274,11 +290,13 @@
       ['200000', '200 kHz'], ['217000', '217 kHz'], ['236000', '236 kHz'],
       ['254000', '254 kHz'], ['287000', '287 kHz'], ['311000', '311 kHz']
     ];
+    // Keep a custom value from the configuration file selectable.
+    if (!bandwidths.some(([key]) => key === selected)) bandwidths.push([escapeHtml(selected), `${escapeHtml(selected)} Hz`]);
     return `
       <label class="pwd-field">
         <span>Bandwidth after watchdog tune / retune</span>
         <select id="pwd-force-bw">
-          ${bandwidths.map(([key, label]) => `<option value="${key}" ${selected === key ? 'selected' : ''}>${label}</option>`).join('')}
+          ${bandwidths.map(([key, label]) => `<option value="${key}" ${escapeHtml(selected) === key ? 'selected' : ''}>${label}</option>`).join('')}
         </select>
         <small>FM-DX TEF values. Auto sends W0; selecting “Keep” sends no bandwidth command.</small>
       </label>`;
@@ -320,9 +338,12 @@
       modal = document.createElement('div');
       modal.id = 'pushover-watchdog-modal';
       modal.className = 'pwd-modal hidden';
+      modal.addEventListener('input', () => { settingsEdited = true; });
       document.body.appendChild(modal);
     }
 
+    settingsEdited = false;
+    savePending = false;
     modal.innerHTML = `
       <div class="pwd-card">
         <div class="pwd-header">
@@ -414,6 +435,7 @@
           ${checkbox('pwd-rds-groups-require-carrier', 'RDS group stream monitoring requires carrier present', config.rdsGroupRequireCarrier)}
           ${field('pwd-blank-dbfs', 'Blank audio threshold dBFS', config.audioSilenceThresholdDbfs, 'number', 'Typical start: -45 dBFS. More negative = less sensitive.')}
           ${field('pwd-blank-seconds', 'Blank duration seconds', config.blankSeconds, 'number')}
+          ${field('pwd-input-loss-seconds', 'Receiver / audio feed loss duration seconds', config.inputLossSeconds ?? 60, 'number', 'Alert when tuner data or captured audio stops reaching the monitor for this long. 0 disables this alert.')}
           ${field('pwd-recovery-seconds', 'Recovery confirmation seconds', config.recoverySeconds, 'number')}
         </div>
 
@@ -445,7 +467,7 @@
             toast('error', 'You must be logged in as an administrator to send test notifications.');
             return;
           }
-          send('PushoverWatchdog:testChannel', { channel });
+          sendUserAction('PushoverWatchdog:testChannel', { channel });
         };
       }
     });
@@ -508,8 +530,10 @@
   }
 
   function readNum(id, fallback) {
-    const n = Number(document.getElementById(id).value);
-    return Number.isFinite(n) ? n : fallback;
+    // An emptied field means "default", not zero.
+    const value = document.getElementById(id).value.trim();
+    const n = Number(value);
+    return value && Number.isFinite(n) ? n : fallback;
   }
 
   function saveFromUi() {
@@ -518,7 +542,11 @@
       return;
     }
     const frequencies = document.getElementById('pwd-frequencies').value
-      .split(/[\s,;]+/).map(x => x.trim()).filter(Boolean);
+      .split(/[\s,;]+/).filter(Boolean);
+    if (!frequencies.some(value => Number(value) > 0)) {
+      toast('error', 'Enter at least one valid frequency in MHz, for example 91.600. Nothing was saved.');
+      return;
+    }
 
     const next = {
       enabled: document.getElementById('pwd-enabled').checked,
@@ -565,12 +593,14 @@
       stereoRequireAudio: document.getElementById('pwd-stereo-require-audio').checked,
       stereoRequireRdsValid: document.getElementById('pwd-stereo-require-rds').checked,
       stereoRecoverySeconds: readNum('pwd-stereo-recovery', 30),
+      inputLossSeconds: readNum('pwd-input-loss-seconds', 60),
       recoverySeconds: readNum('pwd-recovery-seconds', 10),
       alertCooldownMinutes: readNum('pwd-cooldown', 10),
       sendRecoveryNotifications: document.getElementById('pwd-recovery').checked,
       includeRdsInfo: document.getElementById('pwd-rds').checked
     };
-    send('PushoverWatchdog:saveConfig', next);
+    // The form stays marked as edited until the server returns the saved values.
+    savePending = sendUserAction('PushoverWatchdog:saveConfig', next);
   }
 
   function ensureRtLogModal() {
@@ -662,6 +692,7 @@
       rtLogEntries = [];
       rtLogBefore = null;
     }
+    rtLogPaged = !reset;
     rtLogAppendNext = !reset;
     send('PushoverWatchdog:getRtLog', {
       before: reset ? null : rtLogBefore,
@@ -677,8 +708,7 @@
     rtLogAppendNext = false;
     rtLogHasMore = !!page.hasMore;
     rtLogBefore = typeof page.nextBefore === 'string' ? safeText(page.nextBefore, 64) : null;
-    const modal = ensureRtLogModal();
-    if (!modal.classList.contains('hidden')) modal.classList.remove('hidden');
+    ensureRtLogModal();
   }
 
   function openRtLogModal() {
@@ -704,11 +734,13 @@
     send('PushoverWatchdog:getConfig', {});
     const modal = document.getElementById('pushover-watchdog-modal');
     if (modal) modal.classList.remove('hidden');
+    else toast('info', 'Settings are still loading. Try again in a few seconds.');
   }
 
   function closeModal() {
     const modal = document.getElementById('pushover-watchdog-modal');
     if (modal) modal.classList.add('hidden');
+    settingsEdited = false;
   }
 
   function escapeHtml(str) {
@@ -848,6 +880,9 @@
     rtLogHasMore = false;
     rtLogBefore = null;
     rtLogAppendNext = false;
+    rtLogPaged = false;
+    settingsEdited = false;
+    savePending = false;
     started = false;
   }
 

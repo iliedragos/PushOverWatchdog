@@ -11,6 +11,7 @@
       4) stereo indicator unstable/off: the webserver stereo flag drops repeatedly while signal/audio are otherwise OK
       5) RDS group stream loss: a previously active raw RDS group stream stops delivering usable group B blocks
       6) RDS group interruption: configurable number of short four-frame decode interruptions within a rolling minute
+      7) monitoring input loss: receiver data or captured audio stops arriving, so the checks above cannot work
   - Sends optional recovery notifications.
   - Provides rolling RadioText logging, retained for the most recent 7 days.
   - Supports independently switchable Pushover, Telegram and Zabbix notification channels.
@@ -22,6 +23,7 @@ const path = require('path');
 const https = require('https');
 const net = require('net');
 const crypto = require('crypto');
+const { performance } = require('perf_hooks');
 const WebSocket = require('ws');
 
 const { logInfo, logWarn, logError } = require('../../server/console');
@@ -64,7 +66,10 @@ const MAX_NOTIFICATION_RESPONSE_BYTES = 32768;
 const MAX_CONFIG_STRING_CHARS = 512;
 const MAX_TEXT_WS_MESSAGE_BYTES = 262144;
 const MAX_RDS_GROUP_WS_MESSAGE_BYTES = 65536;
-const RDS_GROUP_WS_RECONNECT_MS = 5000;
+const LOCAL_FEED_RECONNECT_MS = 5000;
+// The tuner reports several times per second. Older values are not evaluated.
+const RECEIVER_DATA_STALE_MS = 5000;
+const AUDIO_DATA_STALE_MS = 10000;
 const RDS_GROUP_ARM_VALID_PACKETS = 3;
 const RDS_GROUP_INTERRUPTION_UNREADABLE_FRAMES = BASE_INTERRUPTION_UNREADABLE_FRAMES;
 const RDS_GROUP_TARGET_STABLE_MS = 2000;
@@ -74,6 +79,8 @@ const RT_LOG_CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_RT_LOG_PAGE_SIZE = 250;
 const DEFAULT_RT_LOG_PAGE_SIZE = 100;
 const MAX_RT_SEQUENCE_STATES = 256;
+// Version 2 signatures no longer contain the changeable PS name.
+const RT_SEQUENCE_STATE_VERSION = 2;
 // Hard safety bounds: normal seven-day rolling retention remains unchanged, while
 // malformed or abnormally noisy input cannot grow memory/disk without limit.
 const MAX_CONFIG_FILE_BYTES = 256 * 1024;
@@ -83,12 +90,33 @@ const MAX_RT_LOG_ENTRIES = 100000;
 const MAX_STEREO_HISTORY_SAMPLES = 7200;
 const ADMIN_SESSION_REFRESH_TIMEOUT_MS = 5000;
 const NOTIFICATION_TOTAL_TIMEOUT_MS = 12000;
+// Pushover asks clients to wait at least five seconds before repeating a request.
+const NOTIFICATION_RETRY_BASE_MS = 5000;
+const NOTIFICATION_RETRY_MAX_MS = 5 * 60 * 1000;
+const NOTIFICATION_RETRY_LIFETIME_MS = 60 * 60 * 1000;
+const NOTIFICATION_DELAYED_AFTER_MS = 30000;
+const MAX_QUEUED_NOTIFICATIONS = 20;
 const PRIVATE_FILE_MODE = 0o600;
 // FM-DX publishes RadioText progressively as characters are decoded. Wait until
 // the active RT message has remained unchanged before writing it to history.
 const RT_LOG_STABLE_MS = 4000;
 const RT_LOG_MIN_STABLE_OBSERVATIONS = 2;
 const RUNTIME_KEY = '__PushoverWatchdogRuntime';
+
+// Fault conditions and the wording used when they recover.
+const FREQUENCY_CONDITIONS = Object.freeze({
+  noCarrier: 'carrier',
+  rdsMissing: 'RDS',
+  rdsGroupsMissing: 'RDS group stream',
+  rdsGroupInterrupted: 'RDS group decoding',
+  blank: 'modulation',
+  stereoUnstable: 'stereo indicator'
+});
+const INPUT_CONDITIONS = Object.freeze({
+  receiverLost: 'receiver data',
+  audioLost: 'audio feed'
+});
+const CONDITION_LABELS = Object.freeze({ ...FREQUENCY_CONDITIONS, ...INPUT_CONDITIONS });
 
 // FM-DX can reload plugins inside the same Node.js process. Keep a small
 // runtime registry so an old copy does not leave active timers, WebSockets,
@@ -140,6 +168,11 @@ function runtimeClearTimer(timer) {
   clearTimeout(timer);
   clearInterval(timer);
   runtime.timers.delete(timer);
+}
+
+// Fault and cooldown timing must not depend on wall-clock corrections (NTP).
+function monotonicNow() {
+  return performance.now();
 }
 
 function runtimeAddCleanup(fn) {
@@ -213,6 +246,10 @@ const defaultConfig = {
   stereoRequireRdsValid: false,
   stereoRecoverySeconds: 30,
 
+  // Alert when receiver data or previously available audio stops arriving, since
+  // the other checks are blind meanwhile. 0 disables this alert.
+  inputLossSeconds: 60,
+
   recoverySeconds: 10,
   alertCooldownMinutes: 10,
   sendRecoveryNotifications: true,
@@ -266,6 +303,7 @@ const UI_CONFIG_KEYS = Object.freeze([
   'stereoRequireAudio',
   'stereoRequireRdsValid',
   'stereoRecoverySeconds',
+  'inputLossSeconds',
   'recoverySeconds',
   'alertCooldownMinutes',
   'sendRecoveryNotifications',
@@ -322,6 +360,7 @@ function mergeAndNormalizeConfig(rawConfig) {
   merged.stereoMinDrops = positiveNumber(merged.stereoMinDrops, defaultConfig.stereoMinDrops, 1);
   merged.stereoMinOffSamples = positiveNumber(merged.stereoMinOffSamples, defaultConfig.stereoMinOffSamples, 1);
   merged.stereoRecoverySeconds = positiveNumber(merged.stereoRecoverySeconds, defaultConfig.stereoRecoverySeconds, 1);
+  merged.inputLossSeconds = positiveNumber(merged.inputLossSeconds, defaultConfig.inputLossSeconds, 0);
   merged.recoverySeconds = positiveNumber(merged.recoverySeconds, defaultConfig.recoverySeconds, 1);
   merged.alertCooldownMinutes = positiveNumber(merged.alertCooldownMinutes, defaultConfig.alertCooldownMinutes, 0);
   merged.pushoverPriority = Math.max(-2, Math.min(2, Math.trunc(finiteNumber(merged.pushoverPriority, defaultConfig.pushoverPriority))));
@@ -355,13 +394,19 @@ function normalizeRadioTextFlag(value) {
   return null;
 }
 
+// Number('') and Number(null) are 0; treat blank or non-numeric types as absent.
+function toNumber(value) {
+  if (typeof value === 'number') return value;
+  return typeof value === 'string' && value.trim() ? Number(value) : NaN;
+}
+
 function finiteNumber(value, fallback) {
-  const n = Number(value);
+  const n = toNumber(value);
   return Number.isFinite(n) ? n : fallback;
 }
 
 function positiveNumber(value, fallback, min) {
-  const n = Number(value);
+  const n = toNumber(value);
   return Number.isFinite(n) ? Math.max(min, n) : fallback;
 }
 
@@ -398,7 +443,7 @@ function safeErrorMessage(error, fallback = 'Unknown error') {
   const message = error && typeof error === 'object' && 'message' in error
     ? error.message
     : error;
-  return safeStatusString(message, 512) || fallback;
+  return safeStatusString(message, 512) || safeStatusString(error?.code, 64) || fallback;
 }
 
 function sanitizeReceiverData(raw) {
@@ -514,30 +559,45 @@ function appendPrivateUtf8File(filePath, contents) {
 }
 
 function readConfigFile() {
-  let existing = {};
-  if (fs.existsSync(CONFIG_PATH)) {
-    const parsed = JSON.parse(readBoundedUtf8File(CONFIG_PATH, MAX_CONFIG_FILE_BYTES, 'Pushover Watchdog config')) || {};
-    existing = isPlainObject(parsed) ? parsed : {};
-    restrictPrivateFile(CONFIG_PATH);
-  }
-  return mergeAndNormalizeConfig(existing);
+  // Some Windows editors prepend a byte order mark, which JSON.parse rejects.
+  const text = readBoundedUtf8File(CONFIG_PATH, MAX_CONFIG_FILE_BYTES, 'Pushover Watchdog config').replace(/^\uFEFF/, '');
+  const parsed = JSON.parse(text);
+  if (!isPlainObject(parsed)) throw new Error('The configuration must be a JSON object.');
+  restrictPrivateFile(CONFIG_PATH);
+  return mergeAndNormalizeConfig(parsed);
 }
 
 function ensureConfig() {
   const dir = path.dirname(CONFIG_PATH);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-  let merged;
-  try {
-    merged = readConfigFile();
-  } catch (err) {
-    logError(`[${PLUGIN_NAME}] Invalid config JSON. Keeping defaults and rewriting a valid config: ${err.message}`);
-    merged = mergeAndNormalizeConfig({});
+  let loaded;
+  if (fs.existsSync(CONFIG_PATH)) {
+    try {
+      loaded = readConfigFile();
+    } catch (err) {
+      // The file holds the only copy of the notification credentials. Never
+      // replace it because of a typing mistake; hot reload applies the fix.
+      // Until then stay disabled instead of tuning to the default frequency.
+      logError(`[${PLUGIN_NAME}] Configuration could not be loaded and was left unchanged: ${configErrorMessage(err)} Monitoring is disabled until ${CONFIG_PATH} is corrected.`);
+      return mergeAndNormalizeConfig({ enabled: false });
+    }
+  } else {
+    loaded = mergeAndNormalizeConfig({});
   }
 
-  writeConfigFile(merged);
-  rememberConfigMtime();
-  return merged;
+  // Add settings introduced by newer versions to the file.
+  try {
+    writeConfigFile(loaded);
+  } catch (err) {
+    logWarn(`[${PLUGIN_NAME}] Configuration file could not be updated: ${safeErrorMessage(err)}`);
+  }
+  return loaded;
+}
+
+// JSON.parse errors can quote part of the file, including credentials.
+function configErrorMessage(err) {
+  return err instanceof SyntaxError ? 'the file is not valid JSON.' : safeErrorMessage(err);
 }
 
 function writeConfigFile(nextConfig) {
@@ -564,76 +624,62 @@ function configAffectsFrequencyLoop(oldConfig, newConfig) {
 
 function applyConfig(nextConfig, reason) {
   const previous = config;
-  config = mergeAndNormalizeConfig(nextConfig);
-  if (previous && configAffectsFrequencyLoop(previous, config)) {
+  config = nextConfig;
+  if (configAffectsFrequencyLoop(previous, config)) {
     resetFrequencyStates();
   }
-  if (previous && previous.radioTextLoggingEnabled !== config.radioTextLoggingEnabled) {
+  if (previous.radioTextLoggingEnabled !== config.radioTextLoggingEnabled) {
     // Pending progressive RT must not survive a logging toggle. The settled A/B
     // sequence state deliberately remains intact to avoid duplicate entries.
     clearPendingRadioTextCandidate();
   }
-  if (previous && (previous.enabled !== config.enabled ||
+  if (previous.enabled !== config.enabled ||
       previous.rdsGroupMonitoringEnabled !== config.rdsGroupMonitoringEnabled ||
       previous.rdsGroupRequireCarrier !== config.rdsGroupRequireCarrier ||
       Number(previous.rdsGroupMissingSeconds) !== Number(config.rdsGroupMissingSeconds) ||
-      Number(previous.rdsGroupInterruptionEventsPerMinute) !== Number(config.rdsGroupInterruptionEventsPerMinute))) {
+      Number(previous.rdsGroupInterruptionEventsPerMinute) !== Number(config.rdsGroupInterruptionEventsPerMinute)) {
     resetAllRdsGroupTracking();
-    if (!config.rdsGroupMonitoringEnabled) closeRdsGroupWebSocket();
+    if (!config.rdsGroupMonitoringEnabled) rdsGroupFeed.close();
+  }
+  if (previous.stereoMonitorEnabled && !config.stereoMonitorEnabled) {
+    for (const st of states.values()) {
+      st.stereoHistory = [];
+      st.conditions.stereoUnstable = createCondition();
+    }
   }
   sendPluginMessage('PushoverWatchdog:config', sanitizedConfigForUi(config));
   sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
   logInfo(`[${PLUGIN_NAME}] Configuration reloaded (${reason}).`);
 }
 
-function reloadConfigFromDisk(reason) {
-  try {
-    const reloaded = readConfigFile();
-    rememberConfigMtime();
-    applyConfig(reloaded, reason);
-  } catch (err) {
-    const now = Date.now();
-    if (!lastConfigErrorAt || now - lastConfigErrorAt > 5000) {
-      lastConfigErrorAt = now;
-      logWarn(`[${PLUGIN_NAME}] Config reload skipped because JSON is not valid yet: ${err.message}`);
-    }
-  }
+function warnConfigThrottled(message) {
+  const now = monotonicNow();
+  if (lastConfigErrorAt && now - lastConfigErrorAt < 30000) return;
+  lastConfigErrorAt = now;
+  logWarn(`[${PLUGIN_NAME}] ${message}`);
 }
 
 function startConfigHotReload() {
-  try {
-    const watcher = fs.watch(CONFIG_PATH, { persistent: false }, () => scheduleConfigReload('file change'));
-    runtimeAddCleanup(() => {
-      try { watcher.close(); } catch (_) {}
-    });
-  } catch (err) {
-    logWarn(`[${PLUGIN_NAME}] fs.watch could not be started, using polling only: ${err.message}`);
-  }
-
+  // The file is replaced atomically on save, which detaches fs.watch on Linux,
+  // so one modification-time check per second is the single reload mechanism.
   runtimeSetInterval(() => {
+    let mtime;
     try {
-      const mtime = fs.statSync(CONFIG_PATH).mtimeMs;
-      if (configMtimeMs && mtime !== configMtimeMs) scheduleConfigReload('mtime change');
+      mtime = fs.statSync(CONFIG_PATH).mtimeMs;
     } catch (err) {
-      const now = Date.now();
-      if (!lastConfigErrorAt || now - lastConfigErrorAt > 30000) {
-        lastConfigErrorAt = now;
-        logWarn(`[${PLUGIN_NAME}] Config file stat failed: ${err.message}`);
-      }
+      warnConfigThrottled(`Config file stat failed: ${safeErrorMessage(err)}`);
+      return;
+    }
+    if (mtime === configMtimeMs) return;
+    try {
+      const reloaded = readConfigFile();
+      configMtimeMs = mtime;
+      lastConfigErrorAt = 0;
+      applyConfig(reloaded, 'file change');
+    } catch (err) {
+      warnConfigThrottled(`Config reload skipped: ${configErrorMessage(err)}`);
     }
   }, 1000);
-}
-
-function scheduleConfigReload(reason) {
-  runtimeClearTimer(configReloadTimer);
-  configReloadTimer = runtimeSetTimeout(() => {
-    configReloadTimer = null;
-    try {
-      const mtime = fs.statSync(CONFIG_PATH).mtimeMs;
-      if (mtime === configMtimeMs) return;
-    } catch (_) {}
-    reloadConfigFromDisk(reason);
-  }, 250);
 }
 
 function saveConfig(newConfig) {
@@ -648,10 +694,12 @@ function saveConfig(newConfig) {
     if (Object.prototype.hasOwnProperty.call(rawUiUpdate, key)) uiUpdate[key] = rawUiUpdate[key];
   }
   let secretSource = config;
-  try {
-    secretSource = readConfigFile();
-  } catch (err) {
-    logWarn(`[${PLUGIN_NAME}] UI save kept the loaded notification credentials because the on-disk config was not valid at save time: ${err.message}`);
+  if (fs.existsSync(CONFIG_PATH)) {
+    try {
+      secretSource = readConfigFile();
+    } catch (err) {
+      throw new Error(`The configuration file on the server could not be read and was left unchanged: ${configErrorMessage(err)} Correct it, then save again.`);
+    }
   }
   const merged = mergeAndNormalizeConfig({
     // Preserve server-only and forward-compatible keys that are not represented
@@ -690,7 +738,6 @@ function normalizeFrequencies(value) {
 }
 
 let configMtimeMs = 0;
-let configReloadTimer = null;
 let lastConfigErrorAt = 0;
 let lastForcedTuneAt = 0;
 let offTargetSinceAt = 0;
@@ -703,8 +750,6 @@ let activeTuneStartedAt = 0;
 let lastCheckAt = 0;
 let lastData = null;
 let observedTargetStableSinceAt = 0;
-let textWs = null;
-let rdsGroupWs = null;
 let states = new Map();
 let currentAudio = {
   dbfs: -Infinity,
@@ -712,13 +757,12 @@ let currentAudio = {
   attached: false,
 };
 let lastAudioStream = null;
+let lastReceiverDataAt = 0;
+let textFeedOpenedAt = 0;
+let lastAudioDataAt = 0;
+let inputConditions = createConditions(INPUT_CONDITIONS);
 let audioDataHandler = null;
 let audioCloseHandler = null;
-let textReconnectTimer = null;
-let connectingTextWebSocket = false;
-let rdsGroupReconnectTimer = null;
-let connectingRdsGroupWebSocket = false;
-let rdsGroupSocketConnected = false;
 let radioTextLogEntries = [];
 // RadioText commonly alternates between two RDS A/B sequences (for example,
 // now-playing text and a station/promo message). Keep the latest settled value
@@ -859,23 +903,21 @@ function currentRadioText(data) {
   return { rt, rt0, rt1, rtFlag };
 }
 
+function radioTextIdentity(pi, ps) {
+  // PS often scrolls or changes with the programme, so it identifies the station
+  // only while no PI code is available.
+  return isNonEmptyText(pi) ? `pi:${safeStatusString(pi, 16)}` : `ps:${safeStatusString(ps, 16)}`;
+}
+
 function radioTextSignature(frequency, pi, ps, rt) {
   // The signature represents the fully settled text for one station.
-  return [
-    frequencyKey(frequency),
-    safeStatusString(pi, 16),
-    safeStatusString(ps, 16),
-    safeStatusString(rt, 256)
-  ].join('|');
+  return [frequencyKey(frequency), radioTextIdentity(pi, ps), safeStatusString(rt, 256)].join('|');
 }
 
 function radioTextSequenceKey(frequency, pi, ps, rtFlag) {
   const normalizedFlag = normalizeRadioTextFlag(rtFlag);
-  const safePi = safeStatusString(pi, 16);
-  const safePs = safeStatusString(ps, 16);
-  const identity = safePi ? `pi:${safePi}` : `ps:${safePs}`;
   const sequence = normalizedFlag === null ? 'single' : `rt${normalizedFlag}`;
-  return [frequencyKey(frequency), identity, sequence].join('|');
+  return [frequencyKey(frequency), radioTextIdentity(pi, ps), sequence].join('|');
 }
 
 function rememberSettledRadioTextSequence(sequenceKey, signature) {
@@ -894,7 +936,7 @@ function writeRadioTextSequenceState() {
     const dir = path.dirname(RT_SEQUENCE_STATE_PATH);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const body = {
-      version: 1,
+      version: RT_SEQUENCE_STATE_VERSION,
       sequences: Object.fromEntries(lastSettledRtBySequence)
     };
     writePrivateFileAtomic(RT_SEQUENCE_STATE_PATH, `${JSON.stringify(body, null, 2)}\n`);
@@ -917,7 +959,7 @@ function loadRadioTextSequenceState() {
     if (fs.existsSync(RT_SEQUENCE_STATE_PATH)) {
       const parsed = JSON.parse(readBoundedUtf8File(RT_SEQUENCE_STATE_PATH, MAX_RT_SEQUENCE_STATE_FILE_BYTES, 'RadioText sequence state'));
       restrictPrivateFile(RT_SEQUENCE_STATE_PATH);
-      if (isPlainObject(parsed) && isPlainObject(parsed.sequences)) {
+      if (isPlainObject(parsed) && parsed.version === RT_SEQUENCE_STATE_VERSION && isPlainObject(parsed.sequences)) {
         lastSettledRtBySequence = new Map();
         for (const [key, signature] of Object.entries(parsed.sequences)) {
           if (isNonEmptyText(key) && isNonEmptyText(signature)) {
@@ -930,7 +972,7 @@ function loadRadioTextSequenceState() {
   } catch (err) {
     logWarn(`[${PLUGIN_NAME}] RadioText sequence state could not be loaded: ${err.message}`);
   }
-  // Existing installations do not yet have a state file. Seed the sequence
+  // The state file is missing or from an older version. Seed the sequence
   // tracker from retained history so the upgrade does not immediately repeat
   // the most recently recorded A/B texts.
   rebuildRadioTextSequenceStateFromRetainedLog();
@@ -1072,34 +1114,28 @@ function frequencyKey(freq) {
   return Number.isFinite(n) ? n.toFixed(3) : (safeStatusString(freq, 32) || 'unknown');
 }
 
+function createCondition() {
+  return { since: 0, alerted: false, lastAlertAt: 0, recoverySince: 0 };
+}
+
+function createConditions(definitions) {
+  return Object.fromEntries(Object.keys(definitions).map(kind => [kind, createCondition()]));
+}
+
 function getState(freq) {
   const key = frequencyKey(freq);
   if (!states.has(key)) {
     states.set(key, {
-      noCarrierSince: 0,
-      rdsMissingSince: 0,
-      rdsGroupMissingSince: 0,
+      conditions: createConditions(FREQUENCY_CONDITIONS),
+      suspendedAt: 0,
+      stereoHistory: [],
       rdsGroupLastSeenAt: 0,
+      rdsGroupHeldAt: 0,
       rdsGroupLastType: '',
       rdsGroupValidPackets: 0,
       rdsGroupArmed: false,
       rdsGroupUnreadableStreak: 0,
-      rdsGroupInterruptionEventTimes: [],
-      blankSince: 0,
-      stereoHistory: [],
-      recoverySince: 0,
-      noCarrierAlerted: false,
-      rdsMissingAlerted: false,
-      rdsGroupAlerted: false,
-      rdsGroupInterruptionAlerted: false,
-      blankAlerted: false,
-      stereoAlerted: false,
-      lastNoCarrierAlert: 0,
-      lastRdsMissingAlert: 0,
-      lastRdsGroupAlert: 0,
-      lastBlankAlert: 0,
-      lastStereoAlert: 0,
-      lastRecoveryAlert: 0
+      rdsGroupInterruptionEventTimes: []
     });
   }
   return states.get(key);
@@ -1118,49 +1154,49 @@ function resetObservedTargetStability() {
   observedTargetStableSinceAt = 0;
 }
 
+// Alert flags are kept: an open RDS group alert must still be closed by a
+// recovery message after the receiver returns and delivers a fresh baseline.
 function clearRdsGroupObservationState(st) {
-  st.rdsGroupMissingSince = 0;
   st.rdsGroupLastSeenAt = 0;
+  st.rdsGroupHeldAt = 0;
   st.rdsGroupLastType = '';
   st.rdsGroupValidPackets = 0;
   st.rdsGroupArmed = false;
   resetRdsGroupInterruptionState(st);
 }
 
-function resetRdsGroupTrackingForFrequency(freq) {
-  if (!freq) return;
-  const st = getState(freq);
-  clearRdsGroupObservationState(st);
-  st.rdsGroupAlerted = false;
-  st.rdsGroupInterruptionAlerted = false;
-  st.lastRdsGroupAlert = 0;
-}
-
 function suspendRdsGroupTrackingForOffTarget(freq, observedFreq) {
-  if (!freq || !config.rdsGroupMonitoringEnabled) return;
+  if (!config.rdsGroupMonitoringEnabled) return;
   const st = getState(freq);
-  const hadTracking = st.rdsGroupArmed || st.rdsGroupValidPackets > 0 || st.rdsGroupLastSeenAt || st.rdsGroupMissingSince;
-  if (!hadTracking && !st.rdsGroupAlerted) return;
-
+  if (!st.rdsGroupValidPackets) return;
   clearRdsGroupObservationState(st);
-  st.recoverySince = 0;
-
-  if (!st.rdsGroupAlerted) {
-    st.lastRdsGroupAlert = 0;
-  }
-
   logDebug(`RDS group monitoring suspended for ${frequencyKey(freq)} MHz because the receiver is temporarily on ${Number.isFinite(Number(observedFreq)) ? Number(observedFreq).toFixed(3) : 'another'} MHz.`);
 }
 
 function resetAllRdsGroupTracking() {
   for (const st of states.values()) {
     clearRdsGroupObservationState(st);
-    st.rdsGroupAlerted = false;
-    st.rdsGroupInterruptionAlerted = false;
-    st.lastRdsGroupAlert = 0;
+    st.conditions.rdsGroupsMissing = createCondition();
+    st.conditions.rdsGroupInterrupted = createCondition();
   }
 }
 
+// While the target cannot be observed, elapsed fault/recovery time stands still.
+function suspendEvaluation(now) {
+  for (const st of states.values()) {
+    if (!st.suspendedAt) st.suspendedAt = now;
+  }
+}
+
+function resumeEvaluation(st, now) {
+  if (!st.suspendedAt) return;
+  const gap = now - st.suspendedAt;
+  st.suspendedAt = 0;
+  for (const condition of Object.values(st.conditions)) {
+    if (condition.since) condition.since += gap;
+    if (condition.recoverySince) condition.recoverySince += gap;
+  }
+}
 
 const pluginClientBroadcasts = new WeakMap();
 
@@ -1267,8 +1303,8 @@ runtimeAddCleanup(detachAudioMonitor);
 function attachAudioMonitor() {
   const srv = audioServer.Server;
   const stream = srv && srv.StdIn;
-  if (!stream || stream === process.stdin) return;
-  if (stream === lastAudioStream) return;
+  if (!stream || stream === process.stdin || stream === lastAudioStream) return;
+  if (stream.destroyed || stream.readableEnded) return;
 
   // If FM-DX swaps the audio stream without closing the old one, remove the old
   // listeners before attaching to the new stream. This prevents duplicate audio
@@ -1323,7 +1359,7 @@ function processAudioBuffer(buffer) {
   // Light smoothing, enough for silence detection without overreacting to one quiet buffer.
   if (!Number.isFinite(currentAudio.dbfs)) currentAudio.dbfs = dbfs;
   else currentAudio.dbfs = (currentAudio.dbfs * 0.75) + (dbfs * 0.25);
-  currentAudio.lastUpdate = Date.now();
+  currentAudio.lastUpdate = lastAudioDataAt = monotonicNow();
 }
 
 function disposeLocalWebSocket(socket) {
@@ -1339,64 +1375,80 @@ function disposeLocalWebSocket(socket) {
   } catch (_) {}
 }
 
-function closeTextWebSocket() {
-  runtimeClearTimer(textReconnectTimer);
-  textReconnectTimer = null;
-  connectingTextWebSocket = false;
-  if (textWs) {
-    disposeLocalWebSocket(textWs);
-    textWs = null;
-  }
+// One client implementation for the FM-DX loopback feeds (/text and /rds).
+function createLocalFeed({ endpoint, maxPayload, isEnabled, onOpen, onMessage, onClose }) {
+  let socket = null;
+  let reconnectTimer = null;
+  let outageLogged = false;
+
+  // Report an outage once instead of on every reconnect attempt.
+  const logOutage = detail => {
+    if (outageLogged) return;
+    outageLogged = true;
+    logWarn(`[${PLUGIN_NAME}] ${endpoint} WebSocket ${detail}. Retrying every ${LOCAL_FEED_RECONNECT_MS / 1000} seconds.`);
+  };
+
+  const connect = () => {
+    if (runtime.stopped || socket || reconnectTimer || !isEnabled()) return;
+    const webserverPort = serverConfig.webserver.webserverPort || 8080;
+    const current = new WebSocket(`ws://127.0.0.1:${webserverPort}${endpoint}`, { maxPayload, perMessageDeflate: false });
+    socket = current;
+    current.on('open', () => {
+      outageLogged = false;
+      logInfo(`[${PLUGIN_NAME}] Connected to ${endpoint} WebSocket.`);
+      onOpen();
+    });
+    current.on('message', message => {
+      try { onMessage(message); } catch (err) { logDebug(`Ignored malformed ${endpoint} WebSocket message: ${safeErrorMessage(err)}`); }
+    });
+    current.on('error', err => logOutage(`error: ${safeErrorMessage(err)}`));
+    current.on('close', () => {
+      if (socket !== current) return;
+      socket = null;
+      onClose();
+      logOutage('closed');
+      reconnectTimer = runtimeSetTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, LOCAL_FEED_RECONNECT_MS);
+    });
+  };
+
+  const close = () => {
+    runtimeClearTimer(reconnectTimer);
+    reconnectTimer = null;
+    if (!socket) return;
+    disposeLocalWebSocket(socket);
+    socket = null;
+    onClose();
+  };
+  runtimeAddCleanup(close);
+
+  return { connect, close, isConnected: () => socket?.readyState === WebSocket.OPEN };
 }
 
-runtimeAddCleanup(closeTextWebSocket);
+const textFeed = createLocalFeed({
+  endpoint: '/text',
+  maxPayload: MAX_TEXT_WS_MESSAGE_BYTES,
+  isEnabled: () => true,
+  onOpen: () => { textFeedOpenedAt = monotonicNow(); },
+  onMessage: message => {
+    lastData = sanitizeReceiverData(JSON.parse(message.toString()));
+    lastReceiverDataAt = monotonicNow();
+    updateObservedFrequencyTracking(lastData, lastReceiverDataAt);
+    recordRadioTextIfChanged(lastData);
+  },
+  onClose: () => { lastData = null; }
+});
 
-function scheduleTextWebSocketReconnect() {
-  if (textReconnectTimer) return;
-  textReconnectTimer = runtimeSetTimeout(() => {
-    textReconnectTimer = null;
-    connectTextWebSocket();
-  }, 5000);
-}
-
-function connectTextWebSocket() {
-  if (connectingTextWebSocket || (textWs && (textWs.readyState === WebSocket.OPEN || textWs.readyState === WebSocket.CONNECTING))) return;
-
-  const webserverPort = serverConfig.webserver.webserverPort || 8080;
-  const url = `ws://127.0.0.1:${webserverPort}/text`;
-
-  connectingTextWebSocket = true;
-  textWs = new WebSocket(url, {
-    maxPayload: MAX_TEXT_WS_MESSAGE_BYTES,
-    perMessageDeflate: false
-  });
-  textWs.on('open', () => {
-    connectingTextWebSocket = false;
-    logInfo(`[${PLUGIN_NAME}] Connected to /text WebSocket.`);
-  });
-  textWs.on('message', (message) => {
-    try {
-      if (Buffer.byteLength(message) > MAX_TEXT_WS_MESSAGE_BYTES) {
-        logWarn(`[${PLUGIN_NAME}] Ignored oversized /text WebSocket message.`);
-        return;
-      }
-      lastData = sanitizeReceiverData(JSON.parse(message.toString()));
-      updateObservedFrequencyTracking(lastData, Date.now());
-      recordRadioTextIfChanged(lastData);
-    } catch (_) {}
-  });
-  textWs.on('error', err => {
-    connectingTextWebSocket = false;
-    logWarn(`[${PLUGIN_NAME}] /text WebSocket error: ${err.message}`);
-  });
-  textWs.on('close', () => {
-    connectingTextWebSocket = false;
-    textWs = null;
-    lastData = null;
-    logWarn(`[${PLUGIN_NAME}] /text WebSocket closed. Reconnecting in 5 seconds.`);
-    scheduleTextWebSocketReconnect();
-  });
-}
+const rdsGroupFeed = createLocalFeed({
+  endpoint: '/rds',
+  maxPayload: MAX_RDS_GROUP_WS_MESSAGE_BYTES,
+  isEnabled: () => config.enabled && config.rdsGroupMonitoringEnabled,
+  onOpen: () => { if (activeFrequency) clearRdsGroupObservationState(getState(activeFrequency)); },
+  onMessage: recordRdsGroupFrames,
+  onClose: () => {}
+});
 
 // FM-DX exposes raw RDS group frames on the local /rds WebSocket. Each frame
 // contains four blocks and uses ---- for a block that did not decode cleanly.
@@ -1404,7 +1456,6 @@ function connectTextWebSocket() {
 // distinct so short decode interruptions can be detected without changing the
 // existing long-duration group-stream-loss logic.
 function parseRdsGroupFrameEvents(message) {
-  if (Buffer.byteLength(message) > MAX_RDS_GROUP_WS_MESSAGE_BYTES) return [];
   const text = Buffer.isBuffer(message) ? message.toString('utf8') : String(message ?? '');
   const events = [];
   const framePattern = /G:\r?\n([0-9A-Fa-f-]{16})\r?\n/g;
@@ -1428,9 +1479,9 @@ function parseRdsGroupFrameEvents(message) {
 }
 
 function recordRdsGroupFrames(message) {
-  if (!config.enabled || !config.rdsGroupMonitoringEnabled || !rdsGroupSocketConnected) return;
+  if (!config.enabled || !config.rdsGroupMonitoringEnabled) return;
   const target = activeFrequency;
-  const now = Date.now();
+  const now = monotonicNow();
   if (!target || !canUseRdsGroupFramesForTarget(target, now)) return;
   const settleMs = Math.max(0, Number(config.tuneSettleSeconds)) * 1000;
   if ((now - activeTuneStartedAt) < settleMs) return;
@@ -1448,7 +1499,6 @@ function recordRdsGroupFrames(message) {
       st.rdsGroupLastSeenAt = now;
       st.rdsGroupLastType = event.type;
       st.rdsGroupValidPackets = Math.min(1000000000, st.rdsGroupValidPackets + 1);
-      st.rdsGroupMissingSince = 0;
       if (!st.rdsGroupArmed && st.rdsGroupValidPackets >= RDS_GROUP_ARM_VALID_PACKETS) {
         st.rdsGroupArmed = true;
         logDebug(`RDS group monitoring armed on ${frequencyKey(target)} MHz after ${st.rdsGroupValidPackets} usable groups.`);
@@ -1462,96 +1512,31 @@ function recordRdsGroupFrames(message) {
     }
 
     const transition = advanceRdsGroupInterruptionState(st, [event]);
-    if (transition.thresholdReached && !st.rdsGroupInterruptionAlerted) {
-      const windowState = registerInterruptionEvent(
-        st.rdsGroupInterruptionEventTimes,
-        now,
-        config.rdsGroupInterruptionEventsPerMinute
-      );
-      st.rdsGroupInterruptionEventTimes = windowState.timestamps;
+    if (!transition.thresholdReached) continue;
+    const condition = st.conditions.rdsGroupInterrupted;
+    condition.recoverySince = 0;
+    if (condition.alerted) continue;
 
-      if (windowState.thresholdReached) {
-        st.rdsGroupInterruptionAlerted = true;
-        st.rdsGroupInterruptionEventTimes = [];
-        st.recoverySince = 0;
-        const lastType = st.rdsGroupLastType || 'unknown';
-        const eventWord = windowState.count === 1 ? 'event' : 'events';
-        sendAlert(
-          'rdsGroupInterrupted',
-          target,
-          lastData || {},
-          `RDS group decoding interruptions: ${windowState.count} ${eventWord} within 60 seconds; each event is ${RDS_GROUP_INTERRUPTION_UNREADABLE_FRAMES} consecutive unreadable groups (last usable group: ${lastType}).`
-        );
-      }
-    }
+    const windowState = registerInterruptionEvent(
+      st.rdsGroupInterruptionEventTimes,
+      now,
+      config.rdsGroupInterruptionEventsPerMinute
+    );
+    st.rdsGroupInterruptionEventTimes = windowState.timestamps;
+    if (!windowState.thresholdReached) continue;
+
+    condition.alerted = true;
+    condition.lastAlertAt = now;
+    st.rdsGroupInterruptionEventTimes = [];
+    const eventWord = windowState.count === 1 ? 'event' : 'events';
+    sendAlert(
+      'rdsGroupInterrupted',
+      target,
+      lastData || {},
+      `RDS group decoding interruptions: ${windowState.count} ${eventWord} within 60 seconds; each event is ${RDS_GROUP_INTERRUPTION_UNREADABLE_FRAMES} consecutive unreadable groups (last usable group: ${st.rdsGroupLastType || 'unknown'}).`
+    );
   }
 }
-
-function closeRdsGroupWebSocket() {
-  runtimeClearTimer(rdsGroupReconnectTimer);
-  rdsGroupReconnectTimer = null;
-  connectingRdsGroupWebSocket = false;
-  rdsGroupSocketConnected = false;
-  if (rdsGroupWs) {
-    disposeLocalWebSocket(rdsGroupWs);
-    rdsGroupWs = null;
-  }
-}
-
-runtimeAddCleanup(closeRdsGroupWebSocket);
-
-function scheduleRdsGroupWebSocketReconnect() {
-  if (rdsGroupReconnectTimer || !config.enabled || !config.rdsGroupMonitoringEnabled) return;
-  rdsGroupReconnectTimer = runtimeSetTimeout(() => {
-    rdsGroupReconnectTimer = null;
-    connectRdsGroupWebSocket();
-  }, RDS_GROUP_WS_RECONNECT_MS);
-}
-
-function connectRdsGroupWebSocket() {
-  if (!config.enabled || !config.rdsGroupMonitoringEnabled) return;
-  if (connectingRdsGroupWebSocket || (rdsGroupWs && (rdsGroupWs.readyState === WebSocket.OPEN || rdsGroupWs.readyState === WebSocket.CONNECTING))) return;
-
-  const webserverPort = serverConfig.webserver.webserverPort || 8080;
-  const url = `ws://127.0.0.1:${webserverPort}/rds`;
-  connectingRdsGroupWebSocket = true;
-  rdsGroupWs = new WebSocket(url, {
-    maxPayload: MAX_RDS_GROUP_WS_MESSAGE_BYTES,
-    perMessageDeflate: false
-  });
-  rdsGroupWs.on('open', () => {
-    connectingRdsGroupWebSocket = false;
-    rdsGroupSocketConnected = true;
-    if (activeFrequency) resetRdsGroupTrackingForFrequency(activeFrequency);
-    logInfo(`[${PLUGIN_NAME}] Connected to /rds WebSocket for RDS group monitoring.`);
-  });
-  rdsGroupWs.on('message', message => {
-    try {
-      if (Buffer.byteLength(message) > MAX_RDS_GROUP_WS_MESSAGE_BYTES) {
-        logWarn(`[${PLUGIN_NAME}] Ignored oversized /rds WebSocket message.`);
-        return;
-      }
-      recordRdsGroupFrames(message);
-    } catch (err) {
-      logDebug(`Ignored malformed /rds WebSocket message: ${err.message}`);
-    }
-  });
-  rdsGroupWs.on('error', err => {
-    connectingRdsGroupWebSocket = false;
-    rdsGroupSocketConnected = false;
-    logWarn(`[${PLUGIN_NAME}] /rds WebSocket error: ${err.message}`);
-  });
-  rdsGroupWs.on('close', () => {
-    connectingRdsGroupWebSocket = false;
-    rdsGroupSocketConnected = false;
-    rdsGroupWs = null;
-    if (config.enabled && config.rdsGroupMonitoringEnabled) {
-      logWarn(`[${PLUGIN_NAME}] /rds WebSocket closed. Reconnecting in ${RDS_GROUP_WS_RECONNECT_MS / 1000} seconds.`);
-      scheduleRdsGroupWebSocketReconnect();
-    }
-  });
-}
-
 
 function isAllowedWebSocketOrigin(request) {
   const origin = request?.headers?.origin;
@@ -1727,9 +1712,12 @@ function registerPluginWebSocketAuthHandlers() {
   const connectionHandler = (client, request) => {
     // Decline plugin attachment under aggregate pressure without disrupting
     // other plugins on the shared transport or allocating per-client state.
-    if (pluginClientMessageHandlers.size >= MAX_PLUGIN_CLIENTS ||
-        !takePluginBudget(pluginConnectionBudget, 1, 0)) return;
+    // Administrators are always admitted: their channel token must arrive before
+    // any forged one, even while anonymous connections exhaust the budget.
     const originAllowed = isAllowedWebSocketOrigin(request);
+    const isAdmin = originAllowed && request?.session?.isAdminAuthenticated === true;
+    if (!isAdmin && (pluginClientMessageHandlers.size >= MAX_PLUGIN_CLIENTS ||
+        !takePluginBudget(pluginConnectionBudget, 1, 0))) return;
     client.__pushoverWatchdogOriginAllowed = originAllowed;
     client.__pushoverWatchdogRequest = request || null;
     client.__pushoverWatchdogSession = request?.session || null;
@@ -1769,7 +1757,7 @@ function registerPluginWebSocketAuthHandlers() {
           sendPluginMessageTo(client, 'PushoverWatchdog:toast', { level: 'success', message: 'Pushover Watchdog settings saved.' });
           logInfo(`[${PLUGIN_NAME}] Configuration saved from authenticated UI.`);
         } catch (err) {
-          sendPluginMessageTo(client, 'PushoverWatchdog:toast', { level: 'error', message: `Save failed: ${err.message}` });
+          sendPluginMessageTo(client, 'PushoverWatchdog:toast', { level: 'error', message: `Save failed: ${safeErrorMessage(err)}` });
         }
         return;
       }
@@ -1779,7 +1767,7 @@ function registerPluginWebSocketAuthHandlers() {
         const channel = event.type === 'PushoverWatchdog:test' ? 'pushover' : String(event.value?.channel || '').toLowerCase();
         await sendTestNotification(channel)
           .then(() => sendPluginMessageTo(client, 'PushoverWatchdog:toast', { level: 'success', message: `${channelLabel(channel)} test notification sent.` }))
-          .catch(err => sendPluginMessageTo(client, 'PushoverWatchdog:toast', { level: 'error', message: `${channelLabel(channel)} test failed: ${err.message}` }));
+          .catch(err => sendPluginMessageTo(client, 'PushoverWatchdog:toast', { level: 'error', message: `${channelLabel(channel)} test failed: ${safeErrorMessage(err)}` }));
       }
     };
     const messageHandler = (message) => {
@@ -1821,7 +1809,7 @@ function registerPluginWebSocketAuthHandlers() {
     pluginClientMessageHandlers.set(client, { message: messageHandler, close: closeHandler, state });
     client.on('message', messageHandler);
     client.once('close', closeHandler);
-    if (originAllowed && request?.session?.isAdminAuthenticated === true) ensurePluginClientChannel(client);
+    if (isAdmin) ensurePluginClientChannel(client);
   };
 
   wss.on('connection', connectionHandler);
@@ -1859,7 +1847,7 @@ function isObservedOnFrequency(freq, toleranceMhz = 0.015) {
   return frequenciesMatch(currentObservedFrequency(), freq, toleranceMhz);
 }
 
-function updateObservedFrequencyTracking(data, now = Date.now()) {
+function updateObservedFrequencyTracking(data, now) {
   const observed = Number(data?.freq);
   if (!Number.isFinite(observed)) {
     observedTargetStableSinceAt = 0;
@@ -1879,7 +1867,7 @@ function updateObservedFrequencyTracking(data, now = Date.now()) {
   }
 }
 
-function canUseRdsGroupFramesForTarget(freq, now = Date.now()) {
+function canUseRdsGroupFramesForTarget(freq, now) {
   if (!isObservedOnFrequency(freq)) return false;
   if (!observedTargetStableSinceAt) return false;
   return (now - observedTargetStableSinceAt) >= RDS_GROUP_TARGET_STABLE_MS;
@@ -1931,7 +1919,7 @@ function tuneTo(freq, reason = 'scheduled', options = {}) {
 
   const force = options && options.force === true;
   const key = frequencyKey(freq);
-  const now = Date.now();
+  const now = monotonicNow();
 
   if (!force && isObservedOnFrequency(freq)) {
     logDebug(`Skipped tune to ${key} MHz (${reason}) because receiver is already on target.`);
@@ -1950,7 +1938,7 @@ function tuneTo(freq, reason = 'scheduled', options = {}) {
     .then(ok => {
       if (runtime.stopped) return;
       if (ok) {
-        resetRdsGroupTrackingForFrequency(key);
+        clearRdsGroupObservationState(getState(key));
         logDebug(`Tuned to ${key} MHz (${reason})`);
         applyReceiverOptionsAfterTune(reason);
       } else {
@@ -2003,7 +1991,7 @@ function currentStatusPayload() {
   const d = lastData || sanitizeReceiverData(dataHandler.dataToSend) || {};
   const activeState = activeFrequency ? states.get(frequencyKey(activeFrequency)) : null;
   const rdsGroupLastSeenAgeSeconds = activeState?.rdsGroupLastSeenAt
-    ? Number(Math.max(0, (Date.now() - activeState.rdsGroupLastSeenAt) / 1000).toFixed(1))
+    ? Number(Math.max(0, (monotonicNow() - activeState.rdsGroupLastSeenAt) / 1000).toFixed(1))
     : null;
   return {
     activeFrequency,
@@ -2018,7 +2006,7 @@ function currentStatusPayload() {
     rdsPresent: isRdsPresent(d),
     rdsValid: hasValidRdsIdentity(d),
     rdsGroupMonitoringEnabled: !!config.rdsGroupMonitoringEnabled,
-    rdsGroupSocketConnected: !!rdsGroupSocketConnected,
+    rdsGroupSocketConnected: rdsGroupFeed.isConnected(),
     rdsGroupArmed: !!activeState?.rdsGroupArmed,
     rdsGroupLastType: safeStatusString(activeState?.rdsGroupLastType || '', 4),
     rdsGroupLastSeenAgeSeconds,
@@ -2034,60 +2022,93 @@ function currentStatusPayload() {
     radioTextLogCount: radioTextLogEntries.length,
     audioDbfs: Number.isFinite(currentAudio.dbfs) ? Number(currentAudio.dbfs.toFixed(1)) : null,
     audioAttached: currentAudio.attached,
-    audioAgeSeconds: currentAudio.lastUpdate ? Number(((Date.now() - currentAudio.lastUpdate) / 1000).toFixed(1)) : null,
+    audioAgeSeconds: currentAudio.lastUpdate ? Number(((monotonicNow() - currentAudio.lastUpdate) / 1000).toFixed(1)) : null,
     enabled: !!config.enabled
   };
 }
 
 function tick() {
-  const now = Date.now();
+  if (runCheck(monotonicNow())) sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
+}
 
+// Returns false when the check interval has not elapsed yet.
+function runCheck(now) {
   if (!config.enabled) {
-    if (lastAudioStream || currentAudio.attached) detachAudioMonitor();
-    if (rdsGroupWs || rdsGroupSocketConnected) closeRdsGroupWebSocket();
-    sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
-    return;
+    detachAudioMonitor();
+    rdsGroupFeed.close();
+    // Input-loss detection starts over when monitoring is enabled again.
+    inputConditions = createConditions(INPUT_CONDITIONS);
+    lastAudioDataAt = 0;
+    suspendEvaluation(now);
+    return true;
   }
 
   attachAudioMonitor();
-  if (config.rdsGroupMonitoringEnabled) connectRdsGroupWebSocket();
-  else if (rdsGroupWs || rdsGroupSocketConnected) closeRdsGroupWebSocket();
+  if (config.rdsGroupMonitoringEnabled) rdsGroupFeed.connect();
 
-  if ((now - lastCheckAt) < Math.max(1, Number(config.checkIntervalSeconds || 2)) * 1000) return;
+  if ((now - lastCheckAt) < config.checkIntervalSeconds * 1000) return false;
   lastCheckAt = now;
 
   const targetFreq = chooseNextFrequency(now);
-  if (!targetFreq) {
-    sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
-    return;
-  }
+  evaluateMonitoringInputs(targetFreq, now);
+  if (!targetFreq) return true;
 
-  const settleMs = Math.max(0, Number(config.tuneSettleSeconds)) * 1000;
-  if ((now - activeTuneStartedAt) < settleMs) {
-    sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
-    return;
+  const settleMs = config.tuneSettleSeconds * 1000;
+  if ((now - activeTuneStartedAt) < settleMs) return true;
+
+  if (isReceiverDataStale(now)) {
+    // Old values prove neither a fault nor a recovery.
+    suspendEvaluation(now);
+    clearRdsGroupObservationState(getState(targetFreq));
+    return true;
   }
 
   const d = lastData || sanitizeReceiverData(dataHandler.dataToSend) || {};
   updateObservedFrequencyTracking(d, now);
-  const observedFreq = Number(d.freq);
-  const target = Number(targetFreq);
-  if (!Number.isFinite(observedFreq) || Math.abs(observedFreq - target) > 0.015) {
-    suspendRdsGroupTrackingForOffTarget(targetFreq, observedFreq);
-    maybeForceRetune(targetFreq, observedFreq, now);
-    sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
-    return;
+  if (!frequenciesMatch(d.freq, targetFreq)) {
+    suspendEvaluation(now);
+    maybeForceRetune(targetFreq, d.freq, now);
+    return true;
   }
   offTargetSinceAt = 0;
+  // A manual return to the only target needs the same settling time as a tune
+  // command. Rotation already waits after each tune, and its visits can be short.
+  if (config.frequencies.length === 1 && (now - observedTargetStableSinceAt) < settleMs) return true;
 
   evaluateFrequency(targetFreq, d, now);
-  sendPluginMessage('PushoverWatchdog:status', currentStatusPayload());
+  return true;
 }
 
+function isReceiverDataStale(now) {
+  return textFeed.isConnected() && now - Math.max(lastReceiverDataAt, textFeedOpenedAt) > RECEIVER_DATA_STALE_MS;
+}
+
+function evaluateMonitoringInputs(freq, now) {
+  // With auto-shutdown FM-DX intentionally stops the tuner when nobody listens.
+  const tunerMayStop = serverConfig.autoShutdown === true && serverConfig.xdrd?.wirelessConnection === true;
+  const receiverStale = isReceiverDataStale(now);
+  const audioStale = lastAudioDataAt > 0 && now - lastAudioDataAt > AUDIO_DATA_STALE_MS;
+  const requiredSeconds = config.inputLossSeconds;
+
+  updateCondition(inputConditions, 'receiverLost', {
+    active: requiredSeconds > 0 && receiverStale && !tunerMayStop,
+    since: lastReceiverDataAt || textFeedOpenedAt, requiredSeconds, freq, now,
+    reason: elapsed => `No receiver data for ${Math.round(elapsed)} seconds. Signal, RDS and stereo cannot be monitored; check the tuner connection.`
+  });
+  updateCondition(inputConditions, 'audioLost', {
+    active: requiredSeconds > 0 && audioStale,
+    since: lastAudioDataAt, requiredSeconds, freq, now,
+    reason: elapsed => `No captured audio for ${Math.round(elapsed)} seconds. Silence cannot be monitored; check the audio capture of FM-DX Webserver.`
+  });
+  settleRecoveries(inputConditions, {
+    receiverLost: lastReceiverDataAt > 0 && now - lastReceiverDataAt <= RECEIVER_DATA_STALE_MS,
+    audioLost: lastAudioDataAt > 0 && !audioStale
+  }, { freq, now });
+}
 
 function maybeForceRetune(targetFreq, observedFreq, now) {
-  const intervalSeconds = Number(config.forceRetuneSeconds || 0);
-  if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) return;
+  const intervalSeconds = config.forceRetuneSeconds;
+  if (intervalSeconds <= 0) return;
   const intervalMs = intervalSeconds * 1000;
 
   // forceRetuneSeconds is a grace period since the receiver was first observed away
@@ -2137,12 +2158,6 @@ function isRdsPresent(data) {
   return isRdsLockPresent(data);
 }
 
-function isRdsMissingForAlert(data) {
-  // Alerting is based on decoded RDS identity, not on the raw RDS lock flag.
-  // A lock without valid PI/PS is treated as not safe enough for monitoring.
-  return !hasValidRdsIdentity(data);
-}
-
 function isStereoOn(data) {
   if (!data || typeof data !== 'object') return false;
   const value = data.st;
@@ -2159,10 +2174,10 @@ function isStereoOn(data) {
 function updateStereoHistory(st, now, stereoOn, canCheckStereo) {
   if (!canCheckStereo) {
     st.stereoHistory = [];
-    return { drops: 0, offSamples: 0, samples: 0 };
+    return { drops: 0, offSamples: 0 };
   }
 
-  const windowMs = Math.max(1, Number(config.stereoWindowSeconds || 60)) * 1000;
+  const windowMs = config.stereoWindowSeconds * 1000;
   st.stereoHistory.push({ t: now, on: !!stereoOn });
   let expiredCount = 0;
   while (expiredCount < st.stereoHistory.length && now - st.stereoHistory[expiredCount].t > windowMs) expiredCount++;
@@ -2178,58 +2193,92 @@ function updateStereoHistory(st, now, stereoOn, canCheckStereo) {
     if (i > 0 && st.stereoHistory[i - 1].on && !st.stereoHistory[i].on) drops++;
   }
 
-  return { drops, offSamples, samples: st.stereoHistory.length };
+  return { drops, offSamples };
+}
+
+// Tracks one fault and alerts when it has lasted long enough, then again after
+// each cooldown while it remains active.
+function updateCondition(conditions, kind, { active, since, requiredSeconds, reason, stillActiveSeconds, freq, data, now }) {
+  const condition = conditions[kind];
+  if (!active) {
+    condition.since = 0;
+    return;
+  }
+  if (!condition.since) condition.since = since || now;
+  const elapsed = (now - condition.since) / 1000;
+  if (elapsed < requiredSeconds) return;
+  if (condition.alerted && now - condition.lastAlertAt < config.alertCooldownMinutes * 60000) return;
+
+  const text = condition.alerted
+    ? `${reason(elapsed)} Still active after ${Math.round(stillActiveSeconds ?? elapsed)} seconds.`
+    : reason(elapsed);
+  condition.alerted = true;
+  condition.lastAlertAt = now;
+  sendAlert(kind, freq, data, text);
+}
+
+// Each alerted fault recovers on its own, so a persistent fault cannot hide the
+// recovery of another. Faults that are recovering together share one message.
+function settleRecoveries(conditions, normal, { freq, data, now, secondsFor = {} }) {
+  const recovered = [];
+  let confirming = false;
+  for (const [kind, condition] of Object.entries(conditions)) {
+    if (!condition.alerted) continue;
+    if (!normal[kind]) {
+      condition.recoverySince = 0;
+      continue;
+    }
+    if (!condition.recoverySince) condition.recoverySince = now;
+    if ((now - condition.recoverySince) / 1000 >= (secondsFor[kind] ?? config.recoverySeconds)) recovered.push(kind);
+    else confirming = true;
+  }
+  if (!recovered.length || confirming) return [];
+
+  for (const kind of recovered) conditions[kind] = createCondition();
+  if (config.sendRecoveryNotifications) {
+    sendAlert('recovery', freq, data, `Recovered: ${recovered.map(kind => CONDITION_LABELS[kind]).join(' + ')} back to normal.`);
+  }
+  return recovered;
 }
 
 function evaluateFrequency(freq, data, now) {
   const st = getState(freq);
-  const signalRawDbf = Number(data.sig);
-  const signal = signalFromRawDbf(signalRawDbf);
-  const signalOk = Number.isFinite(signal) && signal >= Number(config.signalThreshold);
-  const audioFresh = currentAudio.lastUpdate && (now - currentAudio.lastUpdate < 10000);
-  const audioDbfs = currentAudio.dbfs;
-  const audioSilent = audioFresh && (audioDbfs === -Infinity || (Number.isFinite(audioDbfs) && audioDbfs <= Number(config.audioSilenceThresholdDbfs)));
+  resumeEvaluation(st, now);
+  const signal = signalFromRawDbf(data.sig);
+  const signalOk = Number.isFinite(signal) && signal >= config.signalThreshold;
+  const audioFresh = currentAudio.lastUpdate > 0 && now - currentAudio.lastUpdate < AUDIO_DATA_STALE_MS;
+  const audioSilent = audioFresh && currentAudio.dbfs <= config.audioSilenceThresholdDbfs;
   const canCheckBlank = audioFresh && (!config.requireCarrierForBlank || signalOk);
   const canCheckRds = !config.requireCarrierForRds || signalOk;
+  // Alerting is based on decoded RDS identity (PI or PS). The raw RDS lock flag is
+  // informational only, because it can be false/transient on noise.
+  const rdsValid = hasValidRdsIdentity(data);
   const stereoOn = isStereoOn(data);
-  const canCheckStereo = !!config.stereoMonitorEnabled &&
+  const canCheckStereo = config.stereoMonitorEnabled &&
     (!config.stereoRequireCarrier || signalOk) &&
     (!config.stereoRequireAudio || (audioFresh && !audioSilent)) &&
-    (!config.stereoRequireRdsValid || hasValidRdsIdentity(data));
+    (!config.stereoRequireRdsValid || rdsValid);
 
   if (config.rdsGroupRequireCarrier && !signalOk) {
     resetRdsGroupInterruptionState(st);
+    // Restart the group timeout when the carrier returns; the decoder needs a
+    // moment to synchronize before missing groups mean anything.
+    st.rdsGroupHeldAt = now;
   }
 
-  // Signal-below-threshold / white-noise condition.
-  if (!signalOk) {
-    if (!st.noCarrierSince) st.noCarrierSince = now;
-    const elapsed = (now - st.noCarrierSince) / 1000;
-    if (elapsed >= Number(config.noCarrierSeconds || 20) && shouldSendActiveAlert(st.noCarrierAlerted, st.lastNoCarrierAlert, now)) {
-      const wasAlerted = st.noCarrierAlerted;
-      st.noCarrierAlerted = true;
-      st.lastNoCarrierAlert = now;
-      sendAlert('noCarrier', freq, data, activeAlertReason(`Signal below threshold / white noise detected for ${Math.round(elapsed)} seconds.`, wasAlerted, elapsed));
-    }
-  } else {
-    st.noCarrierSince = 0;
-  }
+  const update = (kind, options) => updateCondition(st.conditions, kind, { freq, data, now, ...options });
 
-  // RDS missing condition. For alerts, require a valid decoded identity (PI or PS).
-  // Raw RDS lock/pilot is informational only, because it can be false/transient on noise.
-  const rdsMissingForAlert = isRdsMissingForAlert(data);
-  if (canCheckRds && rdsMissingForAlert) {
-    if (!st.rdsMissingSince) st.rdsMissingSince = now;
-    const elapsed = (now - st.rdsMissingSince) / 1000;
-    if (elapsed >= Number(config.rdsMissingSeconds || 30) && shouldSendActiveAlert(st.rdsMissingAlerted, st.lastRdsMissingAlert, now)) {
-      const wasAlerted = st.rdsMissingAlerted;
-      st.rdsMissingAlerted = true;
-      st.lastRdsMissingAlert = now;
-      sendAlert('rdsMissing', freq, data, activeAlertReason(`RDS identity missing for ${Math.round(elapsed)} seconds.`, wasAlerted, elapsed));
-    }
-  } else {
-    st.rdsMissingSince = 0;
-  }
+  update('noCarrier', {
+    active: !signalOk,
+    requiredSeconds: config.noCarrierSeconds,
+    reason: elapsed => `Signal below threshold / white noise detected for ${Math.round(elapsed)} seconds.`
+  });
+
+  update('rdsMissing', {
+    active: canCheckRds && !rdsValid,
+    requiredSeconds: config.rdsMissingSeconds,
+    reason: elapsed => `RDS identity missing for ${Math.round(elapsed)} seconds.`
+  });
 
   // RDS group stream loss. This is intentionally independent from PI/PS:
   // PI/PS can remain cached while raw RDS groups have already stopped arriving.
@@ -2237,107 +2286,46 @@ function evaluateFrequency(freq, data, now) {
   // current target, so it detects a sudden loss without alarming on stations
   // that never provided raw group traffic. A local /rds connection problem also
   // suppresses this condition rather than being misreported as transmitter loss.
-  const canCheckRdsGroups = !!config.rdsGroupMonitoringEnabled &&
-    rdsGroupSocketConnected &&
+  const canCheckRdsGroups = config.rdsGroupMonitoringEnabled &&
+    rdsGroupFeed.isConnected() &&
     st.rdsGroupArmed &&
     (!config.rdsGroupRequireCarrier || signalOk);
-  const rdsGroupAgeSeconds = st.rdsGroupLastSeenAt ? Math.max(0, (now - st.rdsGroupLastSeenAt) / 1000) : Infinity;
-  const rdsGroupsMissingForAlert = canCheckRdsGroups && rdsGroupAgeSeconds >= Number(config.rdsGroupMissingSeconds || 10);
-  if (rdsGroupsMissingForAlert) {
-    if (!st.rdsGroupMissingSince) st.rdsGroupMissingSince = st.rdsGroupLastSeenAt || now;
-    const elapsed = (now - st.rdsGroupMissingSince) / 1000;
-    if (shouldSendActiveAlert(st.rdsGroupAlerted, st.lastRdsGroupAlert, now)) {
-      const wasAlerted = st.rdsGroupAlerted;
-      st.rdsGroupAlerted = true;
-      st.lastRdsGroupAlert = now;
-      const lastType = st.rdsGroupLastType || 'unknown';
-      sendAlert('rdsGroupsMissing', freq, data, activeAlertReason(`RDS group stream missing for ${Math.round(rdsGroupAgeSeconds)} seconds (last usable group: ${lastType}).`, wasAlerted, elapsed));
-    }
-  } else if (canCheckRdsGroups) {
-    st.rdsGroupMissingSince = 0;
-  }
+  const groupReferenceAt = Math.max(st.rdsGroupLastSeenAt, st.rdsGroupHeldAt);
+  const rdsGroupsMissing = canCheckRdsGroups && (now - groupReferenceAt) / 1000 >= config.rdsGroupMissingSeconds;
+  // Recovery needs a real group; a restarted timeout alone proves nothing.
+  const rdsGroupsArriving = canCheckRdsGroups && !rdsGroupsMissing && st.rdsGroupLastSeenAt > st.rdsGroupHeldAt;
+  update('rdsGroupsMissing', {
+    active: rdsGroupsMissing,
+    since: groupReferenceAt,
+    requiredSeconds: config.rdsGroupMissingSeconds,
+    reason: () => `RDS group stream missing for ${Math.round((now - st.rdsGroupLastSeenAt) / 1000)} seconds (last usable group: ${st.rdsGroupLastType || 'unknown'}).`
+  });
 
-  // Blank / silence condition.
-  if (canCheckBlank && audioSilent) {
-    if (!st.blankSince) st.blankSince = now;
-    const elapsed = (now - st.blankSince) / 1000;
-    if (elapsed >= Number(config.blankSeconds || 30) && shouldSendActiveAlert(st.blankAlerted, st.lastBlankAlert, now)) {
-      const wasAlerted = st.blankAlerted;
-      st.blankAlerted = true;
-      st.lastBlankAlert = now;
-      sendAlert('blank', freq, data, activeAlertReason(`Blank / no modulation detected for ${Math.round(elapsed)} seconds.`, wasAlerted, elapsed));
-    }
-  } else {
-    st.blankSince = 0;
-  }
+  update('blank', {
+    active: canCheckBlank && audioSilent,
+    requiredSeconds: config.blankSeconds,
+    reason: elapsed => `Blank / no modulation detected for ${Math.round(elapsed)} seconds.`
+  });
 
-  // Stereo indicator instability/off condition.
-  const stereoStats = updateStereoHistory(st, now, stereoOn, canCheckStereo);
-  if (canCheckStereo) {
-    const stereoDropsTooOften = stereoStats.drops >= Number(config.stereoMinDrops || 3);
-    const stereoOffTooOften = stereoStats.offSamples >= Number(config.stereoMinOffSamples || 2);
-    if ((stereoDropsTooOften || stereoOffTooOften) && shouldSendActiveAlert(st.stereoAlerted, st.lastStereoAlert, now)) {
-      const wasAlerted = st.stereoAlerted;
-      st.stereoAlerted = true;
-      st.lastStereoAlert = now;
-      sendAlert('stereoUnstable', freq, data, activeAlertReason(`Stereo indicator unstable/off: ${stereoStats.drops} drop(s), ${stereoStats.offSamples} off sample(s) in the last ${Math.round(Number(config.stereoWindowSeconds || 60))} seconds.`, wasAlerted, Math.round(Number(config.stereoWindowSeconds || 60))));
-    }
-  }
+  const stereo = updateStereoHistory(st, now, stereoOn, canCheckStereo);
+  const stereoWindowSeconds = Math.round(config.stereoWindowSeconds);
+  update('stereoUnstable', {
+    active: canCheckStereo && (stereo.drops >= config.stereoMinDrops || stereo.offSamples >= config.stereoMinOffSamples),
+    requiredSeconds: 0,
+    stillActiveSeconds: stereoWindowSeconds,
+    reason: () => `Stereo indicator unstable/off: ${stereo.drops} drop(s), ${stereo.offSamples} off sample(s) in the last ${stereoWindowSeconds} seconds.`
+  });
 
-  const stereoNormal = st.stereoAlerted ? (canCheckStereo && stereoOn) : (!canCheckStereo || stereoOn);
-  const rdsGroupsNormal = st.rdsGroupAlerted
-    ? (canCheckRdsGroups && !rdsGroupsMissingForAlert)
-    : (!canCheckRdsGroups || !rdsGroupsMissingForAlert);
-  const rdsGroupInterruptionNormal = !st.rdsGroupInterruptionAlerted || st.rdsGroupUnreadableStreak === 0;
-  const normal = signalOk && (!canCheckBlank || !audioSilent) && (!canCheckRds || !isRdsMissingForAlert(data)) && rdsGroupsNormal && rdsGroupInterruptionNormal && stereoNormal;
-  if (normal && (st.noCarrierAlerted || st.rdsMissingAlerted || st.rdsGroupAlerted || st.rdsGroupInterruptionAlerted || st.blankAlerted || st.stereoAlerted)) {
-    if (!st.recoverySince) st.recoverySince = now;
-    const recoveredFor = (now - st.recoverySince) / 1000;
-    const recoveryRequired = st.stereoAlerted && !st.noCarrierAlerted && !st.rdsMissingAlerted && !st.blankAlerted ? Number(config.stereoRecoverySeconds || 30) : Number(config.recoverySeconds || 10);
-    if (recoveredFor >= recoveryRequired) {
-      const recoveredTypes = [];
-      if (st.noCarrierAlerted) recoveredTypes.push('carrier');
-      if (st.rdsMissingAlerted) recoveredTypes.push('RDS');
-      if (st.rdsGroupAlerted) recoveredTypes.push('RDS group stream');
-      if (st.rdsGroupInterruptionAlerted) recoveredTypes.push('RDS group decoding');
-      if (st.blankAlerted) recoveredTypes.push('modulation');
-      if (st.stereoAlerted) recoveredTypes.push('stereo indicator');
-      st.noCarrierAlerted = false;
-      st.rdsMissingAlerted = false;
-      st.rdsGroupAlerted = false;
-      st.rdsGroupInterruptionAlerted = false;
-      st.blankAlerted = false;
-      st.stereoAlerted = false;
-      st.noCarrierSince = 0;
-      st.rdsMissingSince = 0;
-      st.rdsGroupMissingSince = 0;
-      resetRdsGroupInterruptionState(st);
-      st.blankSince = 0;
-      st.recoverySince = 0;
-
-      if (config.sendRecoveryNotifications && cooldownOk(st.lastRecoveryAlert, now)) {
-        st.lastRecoveryAlert = now;
-        sendAlert('recovery', freq, data, `Recovered: ${recoveredTypes.join(' + ')} back to normal.`);
-      }
-    }
-  } else if (!normal) {
-    st.recoverySince = 0;
-  }
-}
-
-function cooldownOk(lastAlert, now) {
-  const cooldown = Math.max(0, Number(config.alertCooldownMinutes)) * 60000;
-  return !lastAlert || (now - lastAlert) >= cooldown;
-}
-
-
-function shouldSendActiveAlert(isAlreadyAlerted, lastAlertAt, now) {
-  return (!isAlreadyAlerted || cooldownOk(lastAlertAt, now));
-}
-
-function activeAlertReason(baseReason, alreadyAlerted, elapsed) {
-  if (!alreadyAlerted) return baseReason;
-  return `${baseReason} Still active after ${Math.round(elapsed)} seconds.`;
+  const recovered = settleRecoveries(st.conditions, {
+    noCarrier: signalOk,
+    rdsMissing: canCheckRds && rdsValid,
+    rdsGroupsMissing: rdsGroupsArriving,
+    rdsGroupInterrupted: rdsGroupsArriving && st.rdsGroupUnreadableStreak === 0,
+    blank: canCheckBlank && !audioSilent,
+    stereoUnstable: canCheckStereo && stereoOn
+  }, { freq, data, now, secondsFor: { stereoUnstable: config.stereoRecoverySeconds } });
+  // Samples from the closed incident must not immediately raise it again.
+  if (recovered.includes('stereoUnstable')) st.stereoHistory = [];
 }
 
 function formatRds(data) {
@@ -2347,42 +2335,47 @@ function formatRds(data) {
   const rdsValid = hasValidRdsIdentity(data);
   lines.push(`PI: ${isNonEmptyText(data?.pi) ? String(data.pi).trim() : '?'}`);
   if (isNonEmptyText(data?.ps)) lines.push(`PS: ${String(data.ps).trim()}`);
-  if (isNonEmptyText(data?.rt0) || isNonEmptyText(data?.rt1)) lines.push(`RT: ${String(data.rt0 || data.rt1).trim()}`);
+  // Prefer the active A/B buffer; the other one may hold an outdated message.
+  const { rt, rt0, rt1 } = currentRadioText(data);
+  if (rt || rt0 || rt1) lines.push(`RT: ${rt || rt0 || rt1}`);
   lines.push(`RDS lock: ${rdsLock ? 'yes' : '?'}`);
   lines.push(`RDS valid: ${rdsValid ? 'yes' : 'no'}`);
   if (config.rdsGroupMonitoringEnabled && activeFrequency) {
     const st = states.get(frequencyKey(activeFrequency));
     if (st?.rdsGroupArmed) {
-      const age = st.rdsGroupLastSeenAt ? Math.max(0, (Date.now() - st.rdsGroupLastSeenAt) / 1000).toFixed(1) : '?';
+      const age = st.rdsGroupLastSeenAt ? Math.max(0, (monotonicNow() - st.rdsGroupLastSeenAt) / 1000).toFixed(1) : '?';
       lines.push(`RDS group: ${st.rdsGroupLastType || '?'} (${age}s ago)`);
     }
   }
   return lines.length ? '\n' + lines.join('\n') : '';
 }
 
-function sendAlert(kind, freq, data, reason) {
-  const signalRawDbf = Number(data.sig);
-  const audioText = Number.isFinite(currentAudio.dbfs) ? `${currentAudio.dbfs.toFixed(1)} dBFS` : 'n/a';
-  const titleMap = {
-    noCarrier: 'FM-DX: Signal below threshold / white noise',
-    rdsMissing: 'FM-DX: RDS missing',
-    rdsGroupsMissing: 'FM-DX: RDS group stream lost',
-    rdsGroupInterrupted: 'FM-DX: RDS group interruption',
-    blank: 'FM-DX: Blank / no modulation',
-    stereoUnstable: 'FM-DX: Stereo indicator unstable',
-    recovery: 'FM-DX: Recovery'
-  };
-  const message = [
-    reason,
-    `Frequency: ${frequencyKey(freq)} MHz`,
-    `Signal: ${formatSignal(signalRawDbf)}`,
-    `Signal threshold: ${Number(config.signalThreshold).toFixed(1)} ${signalUnitLabel(config.signalUnit)}`,
-    `Audio: ${audioText}`,
-    `Stereo indicator: ${isStereoOn(data) ? 'yes' : 'no'}`,
-    formatRds(data)
-  ].filter(Boolean).join('\n');
+const ALERT_TITLES = Object.freeze({
+  noCarrier: 'FM-DX: Signal below threshold / white noise',
+  rdsMissing: 'FM-DX: RDS missing',
+  rdsGroupsMissing: 'FM-DX: RDS group stream lost',
+  rdsGroupInterrupted: 'FM-DX: RDS group interruption',
+  blank: 'FM-DX: Blank / no modulation',
+  stereoUnstable: 'FM-DX: Stereo indicator unstable',
+  receiverLost: 'FM-DX: Receiver data lost',
+  audioLost: 'FM-DX: Audio feed lost',
+  recovery: 'FM-DX: Recovery'
+});
 
-  dispatchNotifications(titleMap[kind] || 'FM-DX Watchdog', message, kind, freq);
+// Without receiver data the message contains only the reason and the target.
+function sendAlert(kind, freq, data, reason) {
+  const lines = [reason];
+  if (freq) lines.push(`Frequency: ${frequencyKey(freq)} MHz`);
+  if (data) {
+    lines.push(
+      `Signal: ${formatSignal(data.sig)}`,
+      `Signal threshold: ${config.signalThreshold.toFixed(1)} ${signalUnitLabel(config.signalUnit)}`,
+      `Audio: ${Number.isFinite(currentAudio.dbfs) ? `${currentAudio.dbfs.toFixed(1)} dBFS` : 'n/a'}`,
+      `Stereo indicator: ${isStereoOn(data) ? 'yes' : 'no'}`,
+      formatRds(data)
+    );
+  }
+  dispatchNotifications(ALERT_TITLES[kind] || 'FM-DX Watchdog', lines.filter(Boolean).join('\n'), kind, freq);
 }
 
 function channelLabel(channel) {
@@ -2390,42 +2383,77 @@ function channelLabel(channel) {
   return names[channel] || 'Notification channel';
 }
 
-function notificationPayload(title, message, kind, freq) {
-  return {
-    title,
-    message,
-    kind,
-    frequency: Number.isFinite(Number(freq)) ? frequencyKey(freq) : '',
-    timestamp: new Date().toISOString()
-  };
-}
-
 function sendTestNotification(channel) {
   const title = 'FM-DX Watchdog test';
   const message = 'Test notification from FM Monitor.';
-  if (channel === 'pushover') return sendPushover(title, message);
-  if (channel === 'telegram') return sendTelegram(title, message);
-  if (channel === 'zabbix') return sendZabbix(title, message, 'test');
+  return sendToChannel(channel, { title, message, kind: 'test', occurredAt: Date.now() });
+}
+
+function sendToChannel(channel, notification) {
+  if (channel === 'pushover') return sendPushover(notification.title, notification.message);
+  if (channel === 'telegram') return sendTelegram(notification.title, notification.message);
+  if (channel === 'zabbix') return sendZabbix(notification);
   return Promise.reject(new Error('Unknown notification channel.'));
 }
 
+function retryableError(message) {
+  return Object.assign(new Error(message), { retryable: true });
+}
+
+const notificationQueues = new Map();
+
 function dispatchNotifications(title, message, kind, freq) {
-  const tasks = [];
-  if (config.pushoverEnabled) tasks.push({ channel: 'pushover', promise: sendPushover(title, message) });
-  if (config.telegramEnabled) tasks.push({ channel: 'telegram', promise: sendTelegram(title, message) });
-  if (config.zabbixEnabled) tasks.push({ channel: 'zabbix', promise: sendZabbix(title, message, kind, freq) });
-  if (!tasks.length) {
+  const channels = ['pushover', 'telegram', 'zabbix'].filter(channel => config[`${channel}Enabled`]);
+  if (!channels.length) {
     logDebug(`Alert ${kind} was detected, but all notification channels are disabled.`);
     return;
   }
-  for (const task of tasks) {
-    task.promise
-      .then(() => {
-        if (!runtime.stopped) logInfo(`[${PLUGIN_NAME}] ${channelLabel(task.channel)} alert sent: ${kind}${Number.isFinite(Number(freq)) ? ` ${frequencyKey(freq)} MHz` : ''}.`);
-      })
-      .catch(err => {
-        if (!runtime.stopped) logError(`[${PLUGIN_NAME}] ${channelLabel(task.channel)} alert failed: ${safeErrorMessage(err)}`);
-      });
+  const notification = { title, message, kind, freq, occurredAt: Date.now(), queuedAt: monotonicNow() };
+  for (const channel of channels) enqueueNotification(channel, notification);
+}
+
+// One request at a time per channel keeps alerts and recoveries in order. The
+// first entry is the one being delivered; only later entries may be replaced.
+function enqueueNotification(channel, notification) {
+  let queue = notificationQueues.get(channel);
+  if (!queue) notificationQueues.set(channel, queue = []);
+  // A repeated reminder replaces the waiting one unless a recovery lies between.
+  const previous = queue.findLastIndex(item => item.freq === notification.freq && [notification.kind, 'recovery'].includes(item.kind));
+  if (previous > 0 && queue[previous].kind === notification.kind && notification.kind !== 'recovery') queue.splice(previous, 1);
+  if (queue.length >= MAX_QUEUED_NOTIFICATIONS) queue.splice(1, 1);
+  queue.push(notification);
+  if (queue.length === 1) void drainNotifications(channel, queue);
+}
+
+async function drainNotifications(channel, queue) {
+  while (queue.length && !runtime.stopped) {
+    await deliverNotification(channel, queue[0]);
+    queue.shift();
+  }
+}
+
+async function deliverNotification(channel, notification) {
+  const suffix = notification.freq ? ` ${frequencyKey(notification.freq)} MHz` : '';
+  const label = `[${PLUGIN_NAME}] ${channelLabel(channel)} alert`;
+  let delay = NOTIFICATION_RETRY_BASE_MS;
+  while (!runtime.stopped && config[`${channel}Enabled`]) {
+    const age = monotonicNow() - notification.queuedAt;
+    // Say when the event happened, so a late alert is not read as a new one.
+    const message = age > NOTIFICATION_DELAYED_AFTER_MS
+      ? `Delayed notification, detected at ${new Date(notification.occurredAt).toISOString()}.\n${notification.message}`
+      : notification.message;
+    try {
+      await sendToChannel(channel, { ...notification, message });
+      if (!runtime.stopped) logInfo(`${label} sent: ${notification.kind}${suffix}.`);
+      return;
+    } catch (err) {
+      if (runtime.stopped) return;
+      const retry = err?.retryable === true && age + delay < NOTIFICATION_RETRY_LIFETIME_MS;
+      logError(`${label} failed: ${safeErrorMessage(err)}${retry ? `. Retrying in ${delay / 1000} seconds.` : ''}`);
+      if (!retry) return;
+    }
+    await new Promise(resolve => runtimeSetTimeout(resolve, delay));
+    delay = Math.min(delay * 3, NOTIFICATION_RETRY_MAX_MS);
   }
 }
 
@@ -2435,7 +2463,7 @@ function truncateText(value, maxChars) {
   return text.slice(0, Math.max(0, maxChars - 1)) + '…';
 }
 
-function postFormUrlEncoded({ hostname, path: requestPath, body, label }) {
+function postFormUrlEncoded({ hostname, path: requestPath, body, label, retryRateLimit = false }) {
   if (runtime.stopped) return Promise.reject(new Error('Pushover Watchdog runtime stopped.'));
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -2476,15 +2504,18 @@ function postFormUrlEncoded({ hostname, path: requestPath, body, label }) {
         if (res.statusCode >= 200 && res.statusCode < 300) finish(null, response);
         // Providers know the request credentials and may reflect them in any
         // response field. Keep their bodies out of logs and browser diagnostics.
+        // A 4xx answer rejects the request itself, so only server-side trouble or
+        // a temporary rate limit is worth repeating.
+        else if (res.statusCode >= 500 || (retryRateLimit && res.statusCode === 429)) finish(retryableError(`${label} HTTP ${res.statusCode}`));
         else finish(new Error(`${label} HTTP ${res.statusCode}`));
       });
-      res.on('aborted', () => finish(new Error(`${label} response was aborted before completion.`)));
-      res.on('error', err => finish(err));
+      res.on('aborted', () => finish(retryableError(`${label} response was aborted before completion.`)));
+      res.on('error', err => finish(retryableError(safeErrorMessage(err))));
     });
     req.on('timeout', () => req.destroy(new Error(`${label} request timeout`)));
-    req.on('error', err => finish(err));
+    req.on('error', err => finish(retryableError(safeErrorMessage(err))));
     deadlineTimer = runtimeSetTimeout(() => {
-      const error = new Error(`${label} request exceeded the total time limit.`);
+      const error = retryableError(`${label} request exceeded the total time limit.`);
       finish(error);
       req.destroy(error);
     }, NOTIFICATION_TOTAL_TIMEOUT_MS);
@@ -2545,11 +2576,12 @@ function sendTelegram(title, message) {
     hostname: 'api.telegram.org',
     path: `/bot${config.telegramBotToken}/sendMessage`,
     body: payload.toString(),
-    label: 'Telegram'
+    label: 'Telegram',
+    retryRateLimit: true
   });
 }
 
-function sendZabbix(title, message, kind, freq) {
+function sendZabbix({ title, message, kind, freq, occurredAt }) {
   if (runtime.stopped) return Promise.reject(new Error('Pushover Watchdog runtime stopped.'));
   return new Promise((resolve, reject) => {
     if (!config.zabbixServer || !config.zabbixHost || !config.zabbixKey) {
@@ -2557,14 +2589,20 @@ function sendZabbix(title, message, kind, freq) {
       return;
     }
 
-    const event = notificationPayload(title, message, kind, freq);
+    const event = {
+      title,
+      message,
+      kind,
+      frequency: freq ? frequencyKey(freq) : '',
+      timestamp: new Date(occurredAt).toISOString()
+    };
     const requestPayload = Buffer.from(JSON.stringify({
       request: 'sender data',
       data: [{
         host: config.zabbixHost,
         key: config.zabbixKey,
         value: JSON.stringify(event),
-        clock: Math.floor(Date.now() / 1000)
+        clock: Math.floor(occurredAt / 1000)
       }]
     }), 'utf8');
     const header = Buffer.alloc(13);
@@ -2623,16 +2661,16 @@ function sendZabbix(title, message, kind, freq) {
     });
     socket.on('end', () => {
       if (!settled && !parseResponseIfComplete()) {
-        finish(new Error('Incomplete Zabbix response.'));
+        finish(retryableError('Incomplete Zabbix response.'));
       }
     });
-    socket.on('timeout', () => finish(new Error('Zabbix connection timeout')));
-    socket.on('error', err => finish(err));
+    socket.on('timeout', () => finish(retryableError('Zabbix connection timeout')));
+    socket.on('error', err => finish(retryableError(safeErrorMessage(err))));
     socket.on('close', () => {
-      if (!settled) finish(new Error('Zabbix connection closed before a complete response.'));
+      if (!settled) finish(retryableError('Zabbix connection closed before a complete response.'));
     });
     deadlineTimer = runtimeSetTimeout(
-      () => finish(new Error('Zabbix request exceeded the total time limit.')),
+      () => finish(retryableError('Zabbix request exceeded the total time limit.')),
       NOTIFICATION_TOTAL_TIMEOUT_MS
     );
     cleanup = runtimeAddCleanup(() => finish(new Error('Pushover Watchdog runtime stopped.')));
@@ -2642,8 +2680,8 @@ function sendZabbix(title, message, kind, freq) {
 loadRadioTextLog();
 loadRadioTextSequenceState();
 startConfigHotReload();
-connectTextWebSocket();
-if (config.enabled && config.rdsGroupMonitoringEnabled) connectRdsGroupWebSocket();
+textFeed.connect();
+rdsGroupFeed.connect();
 registerPluginWebSocketAuthHandlers();
 runtimeSetInterval(tick, 1000);
 runtimeSetInterval(() => pruneRadioTextLog(Date.now(), false), RT_LOG_CLEANUP_INTERVAL_MS);

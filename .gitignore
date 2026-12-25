@@ -1,0 +1,6 @@
+# Runtime files contain notification credentials and station history.
+PushoverWatchdog.json
+PushoverWatchdog_RadioText.jsonl
+PushoverWatchdog_RadioText_state.json
+.test-upstream/
+node_modules/

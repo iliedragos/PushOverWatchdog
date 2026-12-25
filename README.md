@@ -16,6 +16,7 @@ The plugin is designed for FM monitoring setups using TEF / Headless TEF receive
 - Sudden RDS group-stream loss detection (optional)
 - Short RDS group decoding-interruption detection (`--` gaps after 4 consecutive unreadable groups), with a configurable interruption-events-per-minute trigger
 - Stereo indicator instability detection
+- Receiver data and audio feed loss detection, so the monitor does not go blind unnoticed
 - Recovery notifications
 - Pushover, Telegram & Zabbix alert integration
 - Emergency priority support for Pushover notifications
@@ -234,6 +235,8 @@ Example:
 
 This means the plugin sends an alert if no valid PI or PS is detected for 30 seconds while the signal is above the configured threshold.
 
+FM-DX Webserver keeps showing the last PI and PS after RDS disappears unless **RDS Timeout** is set in its own settings (the default is `0`, never clear). Set that timeout to a few seconds, or enable RDS group stream monitoring below; otherwise a complete RDS loss on an unchanged frequency cannot be seen by this check.
+
 ---
 
 ### RDS Group Stream Loss
@@ -300,6 +303,20 @@ The plugin monitors the stereo indicator reported by FM-DX Webserver. If manual 
 
 ---
 
+### Receiver Data / Audio Feed Loss
+
+Triggered when the monitor itself stops receiving input, for example after a tuner cable, xdrd or audio capture failure. Without this alert the last good values would look like a healthy station.
+
+```json
+"inputLossSeconds": 60
+```
+
+Set it to `0` to disable the alert. Audio loss is reported only if audio was received since FM-DX Webserver started. Receiver loss is not reported when FM-DX Webserver is configured to shut the tuner down automatically while nobody is listening.
+
+While receiver data is missing, or while the receiver is tuned elsewhere, the other checks are paused: that time counts neither toward a fault nor toward a recovery.
+
+---
+
 ## Recovery Notifications
 
 If enabled, the plugin sends a notification when a previously detected issue returns to normal.
@@ -314,6 +331,14 @@ Recovery is confirmed only after the condition remains normal for the configured
 "recoverySeconds": 10
 ```
 
+Each fault recovers independently, so a problem that persists does not hide the recovery of another one. Faults that recover together are reported in one message. Every alert is followed by its own recovery message; `alertCooldownMinutes` limits only the reminders for a fault that is still active.
+
+---
+
+## Notification Delivery
+
+If a notification service cannot be reached or reports a server error, the plugin retries for up to one hour, first after 5 seconds and then at most every 5 minutes. Order is preserved per channel, and a late message states when the event was detected. Requests that the service rejects, for example because of a wrong key, are not repeated.
+
 ---
 
 ## Configuration Hot Reload
@@ -321,6 +346,8 @@ Recovery is confirmed only after the condition remains normal for the configured
 The plugin supports hot-reloading of its configuration file.
 
 Changes made to the configuration file are applied automatically without restarting FM-DX Webserver.
+
+If the file contains a JSON error, it is left unchanged and the problem is written to the FM-DX Webserver log. When this happens at startup, monitoring stays disabled. Correct the file and it is loaded automatically; saving from the panel is refused until then.
 
 A restart is only required after replacing or updating the plugin files.
 
@@ -341,10 +368,12 @@ RadioText A/B sequences are tracked separately, which prevents repetitive entrie
 The configuration panel and RadioText history are available only to administrator-authenticated FM-DX sessions.
 Notification credentials remain server-side in `plugins_configs/PushoverWatchdog.json` and are not returned through the shared plugin WebSocket.
 
+FM-DX Webserver itself rebroadcasts every message that a browser sends on the plugin WebSocket to all connected plugin clients. When an administrator presses **Save settings**, the submitted values (such as thresholds, Telegram chat ID and Zabbix server, but never keys or tokens) are therefore visible to those clients. See `SECURITY.md`.
+
 Unauthenticated/non-admin users cannot:
 
 - Open the FM Monitor configuration panel
-- Read the plugin configuration or RadioText history
+- Request the plugin configuration or RadioText history
 - Receive Pushover/Telegram credentials through the plugin UI
 - Save configuration changes
 - Send test notifications
