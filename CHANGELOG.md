@@ -34,6 +34,7 @@
 - Saving or testing without a connection reports an error instead of doing nothing, and an invalid frequency list is not saved.
 - Text shown in FM-DX toasts is HTML-escaped, because it can contain a remote service's error text.
 - Loaded older RadioText log pages are kept when a new entry arrives; a custom bandwidth from the configuration file stays selected.
+- Settings values are added to the panel through DOM properties instead of generated HTML.
 
 ### Other
 

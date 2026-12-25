@@ -240,45 +240,52 @@
     return !!value && typeof value === 'object' && !Array.isArray(value);
   }
 
+  // Settings are written through DOM properties, never through markup.
+  function element(tag, properties = {}, ...children) {
+    const node = Object.assign(document.createElement(tag), properties);
+    node.append(...children);
+    return node;
+  }
+
+  function labelledControl(label, control, help) {
+    const wrapper = element('label', { className: 'pwd-field' }, element('span', {}, label), control);
+    if (help) wrapper.append(element('small', {}, help));
+    return wrapper;
+  }
+
   function field(id, label, value, type = 'text', help = '') {
-    return `
-      <label class="pwd-field">
-        <span>${label}</span>
-        <input id="${id}" type="${type}" value="${escapeHtml(value ?? '')}">
-        ${help ? `<small>${help}</small>` : ''}
-      </label>`;
+    return labelledControl(label, element('input', { id, type, value: String(value ?? '') }), help);
+  }
+
+  function selectField(id, label, options, selected, help = '') {
+    const select = element('select', { id }, ...options.map(([value, text]) => element('option', { value }, text)));
+    select.value = selected;
+    return labelledControl(label, select, help);
   }
 
   function protectedSecretField(label, configured, configKeys) {
-    const state = configured ? 'Configured on server' : 'Not configured';
-    return `
-      <div class="pwd-field">
-        <span>${label}</span>
-        <div class="pwd-secret-status">${escapeHtml(state)}</div>
-        <small>For security, edit <code>plugins_configs/PushoverWatchdog.json</code> directly (${escapeHtml(configKeys)}). Secrets are not sent through the plugin WebSocket.</small>
-      </div>`;
+    return element('div', { className: 'pwd-field' },
+      element('span', {}, label),
+      element('div', { className: 'pwd-secret-status' }, configured ? 'Configured on server' : 'Not configured'),
+      element('small', {},
+        'For security, edit ',
+        element('code', {}, 'plugins_configs/PushoverWatchdog.json'),
+        ` directly (${configKeys}). Secrets are not sent through the plugin WebSocket.`));
   }
 
   function checkbox(id, label, value) {
-    return `
-      <label class="pwd-check">
-        <input id="${id}" type="checkbox" ${value ? 'checked' : ''}>
-        <span>${label}</span>
-      </label>`;
+    return element('label', { className: 'pwd-check' },
+      element('input', { id, type: 'checkbox', checked: !!value }),
+      element('span', {}, label));
   }
 
   function receiverToggleSelect(id, label, value, help = '') {
     const selected = ['enabled', 'disabled'].includes(String(value)) ? String(value) : 'keep';
-    return `
-      <label class="pwd-field">
-        <span>${label}</span>
-        <select id="${id}">
-          <option value="keep" ${selected === 'keep' ? 'selected' : ''}>Keep current setting</option>
-          <option value="enabled" ${selected === 'enabled' ? 'selected' : ''}>Enabled</option>
-          <option value="disabled" ${selected === 'disabled' ? 'selected' : ''}>Disabled</option>
-        </select>
-        ${help ? `<small>${help}</small>` : ''}
-      </label>`;
+    return selectField(id, label, [
+      ['keep', 'Keep current setting'],
+      ['enabled', 'Enabled'],
+      ['disabled', 'Disabled']
+    ], selected, help);
   }
 
   function bandwidthSelect(value) {
@@ -293,17 +300,10 @@
       ['254000', '254 kHz'], ['287000', '287 kHz'], ['311000', '311 kHz']
     ];
     // Keep a custom value from the configuration file selectable.
-    if (!bandwidths.some(([key]) => key === selected)) bandwidths.push([escapeHtml(selected), `${escapeHtml(selected)} Hz`]);
-    return `
-      <label class="pwd-field">
-        <span>Bandwidth after watchdog tune / retune</span>
-        <select id="pwd-force-bw">
-          ${bandwidths.map(([key, label]) => `<option value="${key}" ${escapeHtml(selected) === key ? 'selected' : ''}>${label}</option>`).join('')}
-        </select>
-        <small>FM-DX TEF values. Auto sends W0; selecting “Keep” sends no bandwidth command.</small>
-      </label>`;
+    if (!bandwidths.some(([key]) => key === selected)) bandwidths.push([selected, `${selected} Hz`]);
+    return selectField('pwd-force-bw', 'Bandwidth after watchdog tune / retune', bandwidths, selected,
+      'FM-DX TEF values. Auto sends W0; selecting “Keep” sends no bandwidth command.');
   }
-
 
   function normalizeSignalUnit(unit) {
     const u = String(unit || '').trim().toLowerCase();
@@ -320,17 +320,12 @@
   }
 
   function selectSignalUnit(value) {
-    const unit = normalizeSignalUnit(value || 'dbuv');
-    return `
-      <label class="pwd-field">
-        <span>Signal unit for monitoring</span>
-        <select id="pwd-signal-unit">
-          <option value="dbuv" ${unit === 'dbuv' ? 'selected' : ''}>dBµV</option>
-          <option value="dbf" ${unit === 'dbf' ? 'selected' : ''}>dBf raw</option>
-          <option value="dbm" ${unit === 'dbm' ? 'selected' : ''}>dBm</option>
-        </select>
-        <small>dBµV/dBm use the same conversion offsets as TEF firmware and FM-DX Webserver: dBµV = raw dBf - 11.25; dBm = raw dBf - 120.</small>
-      </label>`;
+    return selectField('pwd-signal-unit', 'Signal unit for monitoring', [
+      ['dbuv', 'dBµV'],
+      ['dbf', 'dBf raw'],
+      ['dbm', 'dBm']
+    ], normalizeSignalUnit(value || 'dbuv'),
+      'dBµV/dBm use the same conversion offsets as TEF firmware and FM-DX Webserver: dBµV = raw dBf - 11.25; dBm = raw dBf - 120.');
   }
 
   function renderModal() {
@@ -348,117 +343,122 @@
     }
 
     settingsEdited = false;
+    // Static markup only; every setting is added below as DOM nodes.
     modal.innerHTML = `
       <div class="pwd-card">
         <div class="pwd-header">
           <div>
             <h2>FM Monitor</h2>
-            <div class="pwd-subtitle">Pushover Watchdog v${pluginVersion} · ${pluginAuthor} · signal / modulation / RDS / RDS-group / stereo monitoring</div>
+            <div class="pwd-subtitle" data-pwd-section="about"></div>
           </div>
           <button id="pwd-close" class="pwd-icon-btn" aria-label="Close">×</button>
         </div>
 
         <div id="pwd-live-status" class="pwd-status"></div>
 
-        <div class="pwd-grid">
-          ${checkbox('pwd-enabled', 'Enable monitoring and alerts', config.enabled)}
-          ${checkbox('pwd-recovery', 'Send recovery notifications', config.sendRecoveryNotifications)}
-          ${checkbox('pwd-rds', 'Include RDS info in notifications', config.includeRdsInfo)}
-          ${checkbox('pwd-rtlog-enabled', 'Enable RadioText logging (fully loaded RT only / rolling 7 days)', config.radioTextLoggingEnabled)}
-          ${checkbox('pwd-rds-groups-enabled', 'Enable RDS group stream monitoring', config.rdsGroupMonitoringEnabled)}
-          ${checkbox('pwd-require-carrier', 'Blank detection requires carrier present', config.requireCarrierForBlank)}
-          ${checkbox('pwd-require-carrier-rds', 'RDS missing detection requires carrier present', config.requireCarrierForRds)}
-          ${checkbox('pwd-stereo-enabled', 'Enable stereo indicator monitoring', config.stereoMonitorEnabled)}
-        </div>
+        <div class="pwd-grid" data-pwd-section="general"></div>
 
         <h3>Notification channels</h3>
         <div class="pwd-subtitle">Save settings before sending a test notification for a channel.</div>
-        <div class="pwd-grid">
-          ${checkbox('pwd-pushover-enabled', 'Enable Pushover notifications', config.pushoverEnabled)}
-          ${checkbox('pwd-telegram-enabled', 'Enable Telegram notifications', config.telegramEnabled)}
-          ${checkbox('pwd-zabbix-enabled', 'Enable Zabbix sender notifications', config.zabbixEnabled)}
-        </div>
+        <div class="pwd-grid" data-pwd-section="channels"></div>
 
         <h3>Pushover</h3>
-        <div class="pwd-grid">
-          ${protectedSecretField('User Key + API Token', config.pushoverCredentialsConfigured, 'pushoverUserKey / pushoverApiToken')}
-          ${field('pwd-device', 'Device (optional)', config.pushoverDevice)}
-          ${field('pwd-sound', 'Sound', config.pushoverSound)}
-          ${field('pwd-priority', 'Priority', config.pushoverPriority, 'number', 'Use 2 only for Emergency alerts; retry and expire are required then.')}
-          ${field('pwd-retry', 'Emergency retry seconds', config.pushoverRetrySeconds ?? 60, 'number', 'Only used when Priority is 2. Minimum: 30 seconds; normalized to a maximum of 10800 seconds.')}
-          ${field('pwd-expire', 'Emergency expire seconds', config.pushoverExpireSeconds ?? 1800, 'number', 'Only used when Priority is 2. Maximum accepted by Pushover: 10800 seconds (3 hours).')}
-        </div>
+        <div class="pwd-grid" data-pwd-section="pushover"></div>
         <div class="pwd-inline-actions"><button id="pwd-test-pushover" class="pwd-secondary">Test Pushover</button></div>
 
         <h3>Telegram Bot</h3>
-        <div class="pwd-grid">
-          ${protectedSecretField('Bot token', config.telegramBotConfigured, 'telegramBotToken')}
-          ${field('pwd-telegram-chat', 'Chat ID', config.telegramChatId, 'text', 'User, group or channel chat ID where alerts will be sent.')}
-          ${field('pwd-telegram-thread', 'Topic / message thread ID (optional)', config.telegramThreadId, 'text', 'Use only for a Telegram forum topic.')}
-        </div>
+        <div class="pwd-grid" data-pwd-section="telegram"></div>
         <div class="pwd-inline-actions"><button id="pwd-test-telegram" class="pwd-secondary">Test Telegram</button></div>
 
         <h3>Zabbix sender / trapper</h3>
-        <div class="pwd-grid">
-          ${field('pwd-zabbix-server', 'Zabbix server or proxy', config.zabbixServer, 'text', 'A reachable Zabbix server/proxy accepting sender data.')}
-          ${field('pwd-zabbix-port', 'Port', config.zabbixPort ?? 10051, 'number', 'Default trapper port: 10051.')}
-          ${field('pwd-zabbix-host', 'Configured Zabbix host name', config.zabbixHost, 'text', 'Must exactly match the Host name in Zabbix.')}
-          ${field('pwd-zabbix-key', 'Trapper item key', config.zabbixKey, 'text', 'Create this key as a Zabbix trapper item; received value is a JSON alert event.')}
-        </div>
+        <div class="pwd-grid" data-pwd-section="zabbix"></div>
         <div class="pwd-inline-actions"><button id="pwd-test-zabbix" class="pwd-secondary">Test Zabbix</button></div>
 
         <h3>Frequencies and timing</h3>
         <label class="pwd-field pwd-wide">
           <span>Frequencies to check</span>
-          <textarea id="pwd-frequencies" rows="3">${escapeHtml((Array.isArray(config.frequencies) ? config.frequencies : []).join(', '))}</textarea>
+          <textarea id="pwd-frequencies" rows="3"></textarea>
           <small>Use MHz values separated by comma/space, for example: 91.600, 96.200, 101.100</small>
         </label>
-        <div class="pwd-grid">
-          ${field('pwd-interval', 'Check interval seconds', config.checkIntervalSeconds, 'number')}
-          ${field('pwd-settle', 'Tune settle seconds', config.tuneSettleSeconds, 'number')}
-          ${field('pwd-dwell', 'Dwell seconds per frequency', config.dwellSeconds, 'number')}
-          ${field('pwd-force-retune', 'Force retune grace seconds', config.forceRetuneSeconds, 'number', '0 disables forced return. Otherwise the receiver is tuned back after remaining off target for this duration.')}
-          ${field('pwd-cooldown', 'Alert cooldown minutes', config.alertCooldownMinutes, 'number')}
-        </div>
+        <div class="pwd-grid" data-pwd-section="timing"></div>
 
         <h3>Receiver options applied after watchdog tune / retune</h3>
-        <div class="pwd-grid">
-          ${bandwidthSelect(config.forceRetuneBandwidthHz)}
-          ${receiverToggleSelect('pwd-force-ceq', 'cEQ after watchdog tune / retune', config.forceRetuneCeq, 'FM-DX sends the combined G command for cEQ and iMS.')}
-          ${receiverToggleSelect('pwd-force-ims', 'iMS after watchdog tune / retune', config.forceRetuneIms, 'Keep leaves the current receiver value unchanged.')}
-        </div>
+        <div class="pwd-grid" data-pwd-section="receiver"></div>
 
         <h3>Thresholds</h3>
-        <div class="pwd-grid">
-          ${selectSignalUnit(config.signalUnit)}
-          ${field('pwd-signal-threshold', `Minimum expected RF signal (${signalUnitLabel(config.signalUnit)})`, config.signalThreshold, 'number', 'Set this relative to the normal signal level of the monitored station. Below this value triggers signal-below-threshold / white-noise detection.')}
-          ${field('pwd-no-carrier-seconds', 'Signal-below-threshold duration seconds', config.noCarrierSeconds, 'number')}
-          ${field('pwd-rds-missing-seconds', 'RDS missing duration seconds', config.rdsMissingSeconds, 'number', 'Alert when no valid RDS identity (PI or PS) is decoded for this long while monitoring the target frequency.')}
-          ${field('pwd-rds-group-missing-seconds', 'RDS group stream loss duration seconds', config.rdsGroupMissingSeconds, 'number', 'Arms only after three usable RDS groups are received at the current target. A usable group has a valid B block, so transient unreadable blocks do not count as normal traffic.')}
-          ${field('pwd-rds-group-interruption-events-per-minute', 'RDS group interruption events / minute', config.rdsGroupInterruptionEventsPerMinute ?? 1, 'number', 'Each event is 4 consecutive unreadable RDS groups (----). Alert only when this many distinct events occur inside a rolling 60-second window. Allowed range: 1-600. Default 1 preserves v1.0.4 behaviour.')}
-          ${checkbox('pwd-rds-groups-require-carrier', 'RDS group stream monitoring requires carrier present', config.rdsGroupRequireCarrier)}
-          ${field('pwd-blank-dbfs', 'Blank audio threshold dBFS', config.audioSilenceThresholdDbfs, 'number', 'Typical start: -45 dBFS. More negative = less sensitive.')}
-          ${field('pwd-blank-seconds', 'Blank duration seconds', config.blankSeconds, 'number')}
-          ${field('pwd-input-loss-seconds', 'Receiver / audio feed loss duration seconds', config.inputLossSeconds ?? 60, 'number', 'Alert when tuner data or captured audio stops reaching the monitor for this long. Minimum 10 seconds; 0 disables this alert.')}
-          ${field('pwd-recovery-seconds', 'Recovery confirmation seconds', config.recoverySeconds, 'number')}
-        </div>
+        <div class="pwd-grid" data-pwd-section="thresholds"></div>
 
         <h3>Stereo indicator instability</h3>
-        <div class="pwd-grid">
-          ${field('pwd-stereo-window', 'Stereo analysis window seconds', config.stereoWindowSeconds ?? 60, 'number')}
-          ${field('pwd-stereo-min-drops', 'Minimum stereo drops in window', config.stereoMinDrops ?? 3, 'number')}
-          ${field('pwd-stereo-min-off', 'Minimum off samples in window', config.stereoMinOffSamples ?? 2, 'number')}
-          ${field('pwd-stereo-recovery', 'Stereo recovery confirmation seconds', config.stereoRecoverySeconds ?? 30, 'number')}
-          ${checkbox('pwd-stereo-require-carrier', 'Stereo monitoring requires carrier/signal above threshold', config.stereoRequireCarrier)}
-          ${checkbox('pwd-stereo-require-audio', 'Stereo monitoring requires audio/modulation present', config.stereoRequireAudio)}
-          ${checkbox('pwd-stereo-require-rds', 'Stereo monitoring requires valid RDS identity', config.stereoRequireRdsValid)}
-        </div>
+        <div class="pwd-grid" data-pwd-section="stereo"></div>
 
         <div class="pwd-actions">
           <button id="pwd-open-rtlog" class="pwd-secondary"><i class="fa-solid fa-scroll"></i>&nbsp; RadioText log</button>
           <button id="pwd-save" class="pwd-primary">Save settings</button>
         </div>
       </div>`;
+
+    const fillSection = (name, ...nodes) => modal.querySelector(`[data-pwd-section="${name}"]`).append(...nodes);
+    fillSection('about', `Pushover Watchdog v${pluginVersion} · ${pluginAuthor} · signal / modulation / RDS / RDS-group / stereo monitoring`);
+    fillSection('general',
+      checkbox('pwd-enabled', 'Enable monitoring and alerts', config.enabled),
+      checkbox('pwd-recovery', 'Send recovery notifications', config.sendRecoveryNotifications),
+      checkbox('pwd-rds', 'Include RDS info in notifications', config.includeRdsInfo),
+      checkbox('pwd-rtlog-enabled', 'Enable RadioText logging (fully loaded RT only / rolling 7 days)', config.radioTextLoggingEnabled),
+      checkbox('pwd-rds-groups-enabled', 'Enable RDS group stream monitoring', config.rdsGroupMonitoringEnabled),
+      checkbox('pwd-require-carrier', 'Blank detection requires carrier present', config.requireCarrierForBlank),
+      checkbox('pwd-require-carrier-rds', 'RDS missing detection requires carrier present', config.requireCarrierForRds),
+      checkbox('pwd-stereo-enabled', 'Enable stereo indicator monitoring', config.stereoMonitorEnabled));
+    fillSection('channels',
+      checkbox('pwd-pushover-enabled', 'Enable Pushover notifications', config.pushoverEnabled),
+      checkbox('pwd-telegram-enabled', 'Enable Telegram notifications', config.telegramEnabled),
+      checkbox('pwd-zabbix-enabled', 'Enable Zabbix sender notifications', config.zabbixEnabled));
+    fillSection('pushover',
+      protectedSecretField('User Key + API Token', config.pushoverCredentialsConfigured, 'pushoverUserKey / pushoverApiToken'),
+      field('pwd-device', 'Device (optional)', config.pushoverDevice),
+      field('pwd-sound', 'Sound', config.pushoverSound),
+      field('pwd-priority', 'Priority', config.pushoverPriority, 'number', 'Use 2 only for Emergency alerts; retry and expire are required then.'),
+      field('pwd-retry', 'Emergency retry seconds', config.pushoverRetrySeconds ?? 60, 'number', 'Only used when Priority is 2. Minimum: 30 seconds; normalized to a maximum of 10800 seconds.'),
+      field('pwd-expire', 'Emergency expire seconds', config.pushoverExpireSeconds ?? 1800, 'number', 'Only used when Priority is 2. Maximum accepted by Pushover: 10800 seconds (3 hours).'));
+    fillSection('telegram',
+      protectedSecretField('Bot token', config.telegramBotConfigured, 'telegramBotToken'),
+      field('pwd-telegram-chat', 'Chat ID', config.telegramChatId, 'text', 'User, group or channel chat ID where alerts will be sent.'),
+      field('pwd-telegram-thread', 'Topic / message thread ID (optional)', config.telegramThreadId, 'text', 'Use only for a Telegram forum topic.'));
+    fillSection('zabbix',
+      field('pwd-zabbix-server', 'Zabbix server or proxy', config.zabbixServer, 'text', 'A reachable Zabbix server/proxy accepting sender data.'),
+      field('pwd-zabbix-port', 'Port', config.zabbixPort ?? 10051, 'number', 'Default trapper port: 10051.'),
+      field('pwd-zabbix-host', 'Configured Zabbix host name', config.zabbixHost, 'text', 'Must exactly match the Host name in Zabbix.'),
+      field('pwd-zabbix-key', 'Trapper item key', config.zabbixKey, 'text', 'Create this key as a Zabbix trapper item; received value is a JSON alert event.'));
+    fillSection('timing',
+      field('pwd-interval', 'Check interval seconds', config.checkIntervalSeconds, 'number'),
+      field('pwd-settle', 'Tune settle seconds', config.tuneSettleSeconds, 'number'),
+      field('pwd-dwell', 'Dwell seconds per frequency', config.dwellSeconds, 'number'),
+      field('pwd-force-retune', 'Force retune grace seconds', config.forceRetuneSeconds, 'number', '0 disables forced return. Otherwise the receiver is tuned back after remaining off target for this duration.'),
+      field('pwd-cooldown', 'Alert cooldown minutes', config.alertCooldownMinutes, 'number'));
+    fillSection('receiver',
+      bandwidthSelect(config.forceRetuneBandwidthHz),
+      receiverToggleSelect('pwd-force-ceq', 'cEQ after watchdog tune / retune', config.forceRetuneCeq, 'FM-DX sends the combined G command for cEQ and iMS.'),
+      receiverToggleSelect('pwd-force-ims', 'iMS after watchdog tune / retune', config.forceRetuneIms, 'Keep leaves the current receiver value unchanged.'));
+    fillSection('thresholds',
+      selectSignalUnit(config.signalUnit),
+      field('pwd-signal-threshold', `Minimum expected RF signal (${signalUnitLabel(config.signalUnit)})`, config.signalThreshold, 'number', 'Set this relative to the normal signal level of the monitored station. Below this value triggers signal-below-threshold / white-noise detection.'),
+      field('pwd-no-carrier-seconds', 'Signal-below-threshold duration seconds', config.noCarrierSeconds, 'number'),
+      field('pwd-rds-missing-seconds', 'RDS missing duration seconds', config.rdsMissingSeconds, 'number', 'Alert when no valid RDS identity (PI or PS) is decoded for this long while monitoring the target frequency.'),
+      field('pwd-rds-group-missing-seconds', 'RDS group stream loss duration seconds', config.rdsGroupMissingSeconds, 'number', 'Arms only after three usable RDS groups are received at the current target. A usable group has a valid B block, so transient unreadable blocks do not count as normal traffic.'),
+      field('pwd-rds-group-interruption-events-per-minute', 'RDS group interruption events / minute', config.rdsGroupInterruptionEventsPerMinute ?? 1, 'number', 'Each event is 4 consecutive unreadable RDS groups (----). Alert only when this many distinct events occur inside a rolling 60-second window. Allowed range: 1-600. Default 1 preserves v1.0.4 behaviour.'),
+      checkbox('pwd-rds-groups-require-carrier', 'RDS group stream monitoring requires carrier present', config.rdsGroupRequireCarrier),
+      field('pwd-blank-dbfs', 'Blank audio threshold dBFS', config.audioSilenceThresholdDbfs, 'number', 'Typical start: -45 dBFS. More negative = less sensitive.'),
+      field('pwd-blank-seconds', 'Blank duration seconds', config.blankSeconds, 'number'),
+      field('pwd-input-loss-seconds', 'Receiver / audio feed loss duration seconds', config.inputLossSeconds ?? 60, 'number', 'Alert when tuner data or captured audio stops reaching the monitor for this long. Minimum 10 seconds; 0 disables this alert.'),
+      field('pwd-recovery-seconds', 'Recovery confirmation seconds', config.recoverySeconds, 'number'));
+    fillSection('stereo',
+      field('pwd-stereo-window', 'Stereo analysis window seconds', config.stereoWindowSeconds ?? 60, 'number'),
+      field('pwd-stereo-min-drops', 'Minimum stereo drops in window', config.stereoMinDrops ?? 3, 'number'),
+      field('pwd-stereo-min-off', 'Minimum off samples in window', config.stereoMinOffSamples ?? 2, 'number'),
+      field('pwd-stereo-recovery', 'Stereo recovery confirmation seconds', config.stereoRecoverySeconds ?? 30, 'number'),
+      checkbox('pwd-stereo-require-carrier', 'Stereo monitoring requires carrier/signal above threshold', config.stereoRequireCarrier),
+      checkbox('pwd-stereo-require-audio', 'Stereo monitoring requires audio/modulation present', config.stereoRequireAudio),
+      checkbox('pwd-stereo-require-rds', 'Stereo monitoring requires valid RDS identity', config.stereoRequireRdsValid));
+    document.getElementById('pwd-frequencies').value = (Array.isArray(config.frequencies) ? config.frequencies : []).join(', ');
 
     document.getElementById('pwd-close').onclick = closeModal;
     document.getElementById('pwd-save').onclick = saveFromUi;
