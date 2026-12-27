@@ -48,6 +48,7 @@ function harness(t, options = {}) {
       if (name === '../../server/datahandler') return { dataToSend: {} };
       if (name === '../../server/plugins_api') return { getPluginsWss: () => wss, sendPrivilegedCommand: async () => {} };
       if (name === '../../server/stream/3las.server') return {};
+      if (name === 'node:perf_hooks' || name === 'perf_hooks') return { performance: { now: () => now } };
       if (name === './rds-group-monitor') return require('../plugin/PushoverWatchdog/rds-group-monitor');
       return require(name);
     }
@@ -99,6 +100,24 @@ test('repeated unauthenticated actions throttle both reply and warning', async t
   client.emit('message', frame('getConfig'));
   await flush();
   assert.equal(client.sent.length, 2);
+});
+
+test('rejections from reconnecting pages share one log entry per ten minutes', async t => {
+  const h = harness(t);
+  const reject = async () => {
+    const { client } = h.connect();
+    client.emit('message', frame('getConfig'));
+    await flush();
+    assert.equal(client.sent[0].value.loginRequired, true);
+    client.close();
+  };
+  for (let i = 0; i < 40; i++) { await reject(); h.advance(14900); }
+  assert.equal(h.warnings.length, 1);
+  assert.match(h.warnings[0], /reloaded and logged in again\.$/);
+  h.advance(5000);
+  await reject();
+  assert.equal(h.warnings.length, 2);
+  assert.match(h.warnings[1], / 39 more since the previous report\.$/);
 });
 
 test('normal admin read and RadioText request are delivered in order', async t => {

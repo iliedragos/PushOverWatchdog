@@ -53,6 +53,7 @@ const MAX_PLUGIN_TOTAL_PENDING_ACTIONS = 256;
 const MAX_PLUGIN_ACTIVE_ACTIONS = 64;
 const MAX_PLUGIN_CLIENTS = 512;
 const PLUGIN_REJECTION_INTERVAL_MS = 5000;
+const REJECTION_LOG_INTERVAL_MS = 10 * 60 * 1000;
 const PLUGIN_ACTION_TYPES = new Set([
   'PushoverWatchdog:getConfig', 'PushoverWatchdog:getRtLog',
   'PushoverWatchdog:saveConfig', 'PushoverWatchdog:test', 'PushoverWatchdog:testChannel'
@@ -1294,12 +1295,20 @@ function rejectUnauthenticated(client, action) {
   state.lastRejectionAt = now;
   sendPluginMessageTo(client, 'PushoverWatchdog:toast', {
     level: 'error',
-    message: `Administrator login required to ${action}.`
+    message: `Administrator login required to ${action}.`,
+    loginRequired: true
   });
-  // A shared budget also bounds logs when an attacker rotates connections.
-  if (takePluginBudget(pluginWarningBudget, 1, 0)) {
-    logWarn(`[${PLUGIN_NAME}] Rejected unauthenticated plugin action: ${action}.`);
+  // One shared interval bounds the log for stale pages that keep retrying and
+  // for an attacker who rotates connections.
+  const logAt = monotonicNow();
+  if (logAt - rejectionLog.at < REJECTION_LOG_INTERVAL_MS) {
+    rejectionLog.suppressed++;
+    return;
   }
+  const repeats = rejectionLog.suppressed ? ` ${rejectionLog.suppressed} more since the previous report.` : '';
+  rejectionLog.at = logAt;
+  rejectionLog.suppressed = 0;
+  logWarn(`[${PLUGIN_NAME}] Rejected unauthenticated plugin action: ${action}. A page left open since before a server restart has to be reloaded and logged in again.${repeats}`);
 }
 
 function detachAudioMonitor() {
@@ -1601,7 +1610,7 @@ function takePluginBudget(budget, frames, bytes) {
 const pluginFrameBudget = createPluginBudget(2000, 16 * 1024 * 1024);
 const pluginActionBudget = createPluginBudget(128, 0, 2);
 const pluginConnectionBudget = createPluginBudget(128, 0, 2);
-const pluginWarningBudget = createPluginBudget(1, 0);
+const rejectionLog = { at: -Infinity, suppressed: 0 };
 
 function detachPluginClient(client) {
   const handlers = pluginClientMessageHandlers.get(client);

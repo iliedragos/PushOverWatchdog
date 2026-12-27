@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.1 - 2026-12-27
+
+- A page left open as administrator across a server restart no longer reconnects every 15 seconds and fills the log. It asks once for a new login and stops until the next action in the panel.
+- Rejected unauthenticated actions are logged at most once every 10 minutes, with the number of repeats, and state the usual cause.
+
 ## v1.1.0 - 2026-12-25
 
 ### Monitoring

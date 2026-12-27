@@ -54,7 +54,7 @@
   }
 
   const pluginName = 'Pushover Watchdog';
-  const pluginVersion = '1.1.0';
+  const pluginVersion = '1.1.1';
   const pluginAuthor = 'by Play Radio Constanta';
   const maxPluginMessageBytes = 65536;
   // Bound aggregate work before parsing or inspecting the dashboard DOM.
@@ -81,6 +81,8 @@
   let settingsEdited = false;
   let savePending = false;
   let editedAfterSave = false;
+  // Set when the server no longer accepts this page's administrator session.
+  let loginRequired = false;
 
   function wsUrl() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -149,6 +151,16 @@
         if (!channelToken && /^[A-Za-z0-9_-]{32,128}$/.test(token)) channelToken = token;
         return;
       }
+      // A server restart ends every FM-DX session while this page still shows the
+      // administrator controls. Retrying cannot succeed until the next login.
+      // Administrators receive their token first, so a forged copy is ignored.
+      if (!channelToken && msg.type === 'PushoverWatchdog:toast' &&
+          isPlainObject(msg.value) && msg.value.loginRequired === true) {
+        loginRequired = true;
+        toast('error', 'Your administrator session has ended. Reload the page and log in again.');
+        socket.close();
+        return;
+      }
       // FM-DX's /data_plugins endpoint rebroadcasts browser-originated plugin
       // messages to every plugin client. Accept privileged plugin responses only
       // when they carry the per-connection token issued directly by the backend.
@@ -193,7 +205,7 @@
       ws = null;
       channelToken = null;
       savePending = false;
-      if (runtime.stopped || !isAdminAuthenticated()) return;
+      if (runtime.stopped || loginRequired || !isAdminAuthenticated()) return;
       if (!flooded && receivedConfig && performance.now() - openedAt >= stableConnectionMs) {
         wsReconnectDelayMs = baseReconnectDelayMs;
       }
@@ -208,6 +220,13 @@
     });
   }
 
+  // Another tab may have logged in again, so a user action allows one new attempt.
+  function retryAfterLoginRequired() {
+    if (!loginRequired) return;
+    loginRequired = false;
+    connect();
+  }
+
   function send(type, value) {
     const payload = JSON.stringify({ type, value });
     if (runtime.stopped || !isAdminAuthenticated()) return false;
@@ -218,6 +237,7 @@
 
   function sendUserAction(type, value) {
     if (send(type, value)) return true;
+    retryAfterLoginRequired();
     toast('error', 'Not connected to FM-DX Webserver. Nothing was sent; try again in a few seconds.');
     return false;
   }
@@ -703,6 +723,7 @@
       before: reset ? null : rtLogBefore,
       limit: 100
     });
+    retryAfterLoginRequired();
   }
 
   function applyRtLogPage(page) {
@@ -737,6 +758,7 @@
       return;
     }
     send('PushoverWatchdog:getConfig', {});
+    retryAfterLoginRequired();
     const modal = document.getElementById('pushover-watchdog-modal');
     if (modal) modal.classList.remove('hidden');
     else toast('info', 'Settings are still loading. Try again in a few seconds.');
@@ -888,6 +910,7 @@
     rtLogPaged = false;
     settingsEdited = false;
     savePending = false;
+    loginRequired = false;
     started = false;
   }
 
