@@ -257,16 +257,26 @@ test('an ended administrator session stops reconnecting until the next panel act
     assert.equal(h.timers.size, 0);
   }
 
-  // After a login elsewhere the same page works without a reload.
-  h.openModal();
+  // After a login elsewhere the same page works without a reload, even while
+  // the browser is still closing the rejected socket.
+  h.requestRtLog(true);
+  const closing = h.sockets.at(-1);
+  closing.deferClose = true;
+  closing.open();
+  closing.receive(loginRequired);
+  h.requestRtLog(true);
   const socket = h.sockets.at(-1);
   socket.open();
   socket.receive({ type: 'PushoverWatchdog:channel', value: { token: 'a'.repeat(32) } });
   socket.receive({ type: 'PushoverWatchdog:config', channelToken: 'a'.repeat(32), value: { enabled: true } });
   assert.equal(h.snapshot().config.enabled, true);
+  assert.equal(socket.sent.at(-1).type, 'PushoverWatchdog:getRtLog', 'the lost request is repeated');
+  const attempts = h.sockets.length;
+  closing.finishClose();
+  assert.equal(h.timers.size, 0);
   socket.close();
   h.fire(5000);
-  assert.equal(h.sockets.at(-1).readyState, 0);
+  assert.equal(h.sockets.length, attempts + 1);
 });
 
 test('a forged login request cannot disconnect an authenticated panel', t => {
@@ -278,4 +288,8 @@ test('a forged login request cannot disconnect an authenticated panel', t => {
   socket.receive(loginRequired);
   assert.equal(socket.readyState, 1);
   assert.equal(h.toasts.length, 0);
+  // The backend's own notice carries the token, for a session that ends later.
+  socket.receive({ ...loginRequired, channelToken: 'a'.repeat(32) });
+  assert.equal(socket.readyState, 3);
+  assert.equal(h.timers.size, 0);
 });

@@ -83,6 +83,8 @@
   let editedAfterSave = false;
   // Set when the server no longer accepts this page's administrator session.
   let loginRequired = false;
+  // RadioText request made without a connection: { reset }.
+  let rtLogRequestLost = null;
 
   function wsUrl() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -154,11 +156,13 @@
       // A server restart ends every FM-DX session while this page still shows the
       // administrator controls. Retrying cannot succeed until the next login.
       // Administrators receive their token first, so a forged copy is ignored.
-      if (!channelToken && msg.type === 'PushoverWatchdog:toast' &&
-          isPlainObject(msg.value) && msg.value.loginRequired === true) {
+      if (msg.type === 'PushoverWatchdog:toast' && isPlainObject(msg.value) && msg.value.loginRequired === true &&
+          (!channelToken || msg.channelToken === channelToken)) {
         loginRequired = true;
-        toast('error', 'Your administrator session has ended. Reload the page and log in again.');
-        socket.close();
+        releaseSocket();
+        toast('error', settingsEdited
+          ? 'Your administrator session has ended. Unsaved settings are kept here: log in again in another tab, then save.'
+          : 'Your administrator session has ended. Reload the page and log in again.');
         return;
       }
       // FM-DX's /data_plugins endpoint rebroadcasts browser-originated plugin
@@ -177,6 +181,7 @@
         if (!settingsEdited || (savePending && !editedAfterSave)) renderModal();
         else if (changed && !savePending) toast('info', 'Settings were changed elsewhere. Saving this form will overwrite them.');
         savePending = false;
+        if (rtLogRequestLost) requestRtLog(rtLogRequestLost.reset);
       }
       if (msg.type === 'PushoverWatchdog:status') {
         if (!isPlainObject(msg.value)) return;
@@ -200,12 +205,8 @@
     });
     socket.addEventListener('close', () => {
       if (ws !== socket) return;
-      runtimeClearTimer(wsConfigTimer);
-      wsConfigTimer = null;
-      ws = null;
-      channelToken = null;
-      savePending = false;
-      if (runtime.stopped || loginRequired || !isAdminAuthenticated()) return;
+      releaseSocket();
+      if (runtime.stopped || !isAdminAuthenticated()) return;
       if (!flooded && receivedConfig && performance.now() - openedAt >= stableConnectionMs) {
         wsReconnectDelayMs = baseReconnectDelayMs;
       }
@@ -218,6 +219,17 @@
         }, reconnectDelay);
       }
     });
+  }
+
+  // Detaching first lets a new attempt start before the browser reports the close.
+  function releaseSocket() {
+    const socket = ws;
+    ws = null;
+    runtimeClearTimer(wsConfigTimer);
+    wsConfigTimer = null;
+    channelToken = null;
+    savePending = false;
+    if (socket) try { socket.close(); } catch (_) {}
   }
 
   // Another tab may have logged in again, so a user action allows one new attempt.
@@ -719,10 +731,11 @@
     }
     rtLogPaged = !reset;
     rtLogAppendNext = !reset;
-    send('PushoverWatchdog:getRtLog', {
+    const sent = send('PushoverWatchdog:getRtLog', {
       before: reset ? null : rtLogBefore,
       limit: 100
     });
+    rtLogRequestLost = sent ? null : { reset };
     retryAfterLoginRequired();
   }
 
@@ -894,22 +907,16 @@
     removePluginUi();
     runtimeClearTimer(wsReconnectTimer);
     wsReconnectTimer = null;
-    runtimeClearTimer(wsConfigTimer);
-    wsConfigTimer = null;
-    if (ws) {
-      try { ws.close(); } catch (_) {}
-      ws = null;
-    }
+    releaseSocket();
     config = null;
     status = null;
-    channelToken = null;
     rtLogEntries = [];
     rtLogHasMore = false;
     rtLogBefore = null;
     rtLogAppendNext = false;
     rtLogPaged = false;
+    rtLogRequestLost = null;
     settingsEdited = false;
-    savePending = false;
     loginRequired = false;
     started = false;
   }
