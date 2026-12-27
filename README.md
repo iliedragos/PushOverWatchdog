@@ -303,6 +303,12 @@ The plugin monitors the stereo indicator reported by FM-DX Webserver. If manual 
 
 ---
 
+### "Rejected unauthenticated plugin action" in the log
+
+FM-DX Webserver ends all logins when it restarts. A page that was left open as administrator is then rejected until someone logs in again. Monitoring and notifications are not affected. The entry appears at most once every 10 minutes.
+
+---
+
 ### Receiver Data / Audio Feed Loss
 
 Triggered when the monitor itself stops receiving input, for example after a tuner cable, xdrd or audio capture failure. Without this alert the last good values would look like a healthy station.

@@ -53,6 +53,7 @@ const MAX_PLUGIN_TOTAL_PENDING_ACTIONS = 256;
 const MAX_PLUGIN_ACTIVE_ACTIONS = 64;
 const MAX_PLUGIN_CLIENTS = 512;
 const PLUGIN_REJECTION_INTERVAL_MS = 5000;
+const REJECTION_LOG_INTERVAL_MS = 10 * 60 * 1000;
 const PLUGIN_ACTION_TYPES = new Set([
   'PushoverWatchdog:getConfig', 'PushoverWatchdog:getRtLog',
   'PushoverWatchdog:saveConfig', 'PushoverWatchdog:test', 'PushoverWatchdog:testChannel'
@@ -1289,17 +1290,31 @@ function isAdminAuthenticatedWs(client) {
 
 function rejectUnauthenticated(client, action) {
   const state = pluginClientMessageHandlers.get(client)?.state;
+  if (!state) return;
+  logRejection(action);
   const now = Date.now();
-  if (!state || now - state.lastRejectionAt < PLUGIN_REJECTION_INTERVAL_MS) return;
+  if (now - state.lastRejectionAt < PLUGIN_REJECTION_INTERVAL_MS) return;
   state.lastRejectionAt = now;
   sendPluginMessageTo(client, 'PushoverWatchdog:toast', {
     level: 'error',
-    message: `Administrator login required to ${action}.`
+    message: `Administrator login required to ${action}.`,
+    // A stalled session store does not prove that the session has ended.
+    loginRequired: client.__pushoverWatchdogSessionTimedOut !== true
   });
-  // A shared budget also bounds logs when an attacker rotates connections.
-  if (takePluginBudget(pluginWarningBudget, 1, 0)) {
-    logWarn(`[${PLUGIN_NAME}] Rejected unauthenticated plugin action: ${action}.`);
+}
+
+// One shared interval bounds the log for stale pages that keep retrying and for
+// an attacker who rotates connections.
+function logRejection(action) {
+  const now = monotonicNow();
+  if (now - rejectionLog.at < REJECTION_LOG_INTERVAL_MS) {
+    rejectionLog.suppressed++;
+    return;
   }
+  const repeats = rejectionLog.suppressed ? ` ${rejectionLog.suppressed} more since the previous report.` : '';
+  rejectionLog.at = now;
+  rejectionLog.suppressed = 0;
+  logWarn(`[${PLUGIN_NAME}] Rejected unauthenticated plugin action: ${action}. A page left open since before a server restart needs a new administrator login.${repeats}`);
 }
 
 function detachAudioMonitor() {
@@ -1601,7 +1616,7 @@ function takePluginBudget(budget, frames, bytes) {
 const pluginFrameBudget = createPluginBudget(2000, 16 * 1024 * 1024);
 const pluginActionBudget = createPluginBudget(128, 0, 2);
 const pluginConnectionBudget = createPluginBudget(128, 0, 2);
-const pluginWarningBudget = createPluginBudget(1, 0);
+const rejectionLog = { at: -Infinity, suppressed: 0 };
 
 function detachPluginClient(client) {
   const handlers = pluginClientMessageHandlers.get(client);
@@ -1678,7 +1693,7 @@ function refreshAdminAuthenticatedWs(client) {
     let timeoutTimer = null;
     let stopCleanup = null;
 
-    const finish = (err) => {
+    const finish = (err, timedOut = false) => {
       if (settled) return;
       settled = true;
       pluginClientAuthCancellations.delete(client);
@@ -1688,6 +1703,7 @@ function refreshAdminAuthenticatedWs(client) {
       stopCleanup = null;
 
       if (!ownsPluginClient(client, request)) { resolve(false); return; }
+      client.__pushoverWatchdogSessionTimedOut = timedOut;
       client.__pushoverWatchdogSession = err ? null : (request?.session || session);
       resolve(isAdminAuthenticatedWs(client));
     };
@@ -1695,12 +1711,12 @@ function refreshAdminAuthenticatedWs(client) {
     pluginClientAuthCancellations.set(client, () => finish(new Error('Plugin client disconnected.')));
     stopCleanup = runtimeAddCleanup(() => finish(new Error('Plugin runtime stopped.')));
     timeoutTimer = runtimeSetTimeout(
-      () => finish(new Error('Administrator session refresh timed out.')),
+      () => finish(new Error('Administrator session refresh timed out.'), true),
       ADMIN_SESSION_REFRESH_TIMEOUT_MS
     );
 
     try {
-      if (typeof session.reload === 'function') session.reload(finish);
+      if (typeof session.reload === 'function') session.reload(err => finish(err));
       else finish();
     } catch (err) {
       finish(err);
